@@ -34,17 +34,22 @@ struct Shell
     /** How many bytes of output the last `tick` showed: nothing to draw again when it is 0. */
     arrived: usize
 
-    // What has gone wrong, first to last. The view's callbacks hold this and the pseudo-terminal, and
-    // not the shell, which holds the view.
-    private errors: Buf[IoError]
+    // The first thing that could not be sent to the program. The view's callbacks hold this and the
+    // pseudo-terminal, and not the shell, which holds the view.
+    private unsent: Buf[IoError]
+
+    // Why the program can no longer be read.
+    private lost: Option[IoError]
 
     /** Shows what the program has written since the last call and sends what it has not yet had room
-     * for. False once the program has closed its terminal, or it can no longer be read.
+     * for. False once the program has closed its terminal, or it can no longer be read. **A failure to
+     * send does not stop the reading**: a program that has gone takes no more input, and may still
+     * have output to be shown.
      */
     tick(*self) -> bool
         self.arrived = 0
 
-        if self.errors.len() > 0 then return false
+        if self.lost.is_some() then return false
 
         for _ in 0..<READS
             self.pty.pump(&*self.view.term,millis(0)) match
@@ -53,7 +58,7 @@ struct Shell
 
                     self.arrived += n
                 Err(e) ->
-                    self.errors.push(e)
+                    self.lost = Some(e)
                     return false
 
         !self.pty.ended()
@@ -79,8 +84,13 @@ struct Shell
     /** How the program ended, or `None` while it runs. */
     status(*self) -> Result[Option[Status], IoError] = self.pty.status()
 
-    /** What went wrong between the view and the program, if anything has. */
-    failure(self) -> Option[IoError] = if self.errors.len() > 0 then Some(self.errors[0]) else None
+    /** Why the program can no longer be read, if it cannot. Its end is not a failure. */
+    failure(self) -> Option[IoError] = self.lost
+
+    /** The first failure to send what the view had for the program, its input or a new size, if
+     * there has been one. What `write` and `resize` of the shell answer is not kept here.
+     */
+    write_failure(self) -> Option[IoError] = if self.unsent.len() > 0 then Some(self.unsent[0]) else None
 
     /** Hangs the terminal up, which ends a program that does not ask otherwise. */
     close(*self) = self.pty.close()
@@ -95,15 +105,16 @@ open_shell(id: int, program: string = "/bin/sh", args: []const string = [], dir:
            on_copy: &Fn(string) -> unit = text -> (),
            on_paste: &Fn() -> unit = () -> ()) -> Result[&Shell, IoError]
     val pty = spawn_shell(program, args, dir, env, WindowSize(24, 80))?
-    val errors: Buf[IoError] = buf()
+    val unsent: Buf[IoError] = buf()
     val view = terminal_view(terminal(24, 80, scrollback_rows), id,
-                             bytes -> if !pty.ended() then noted(errors, pty.write(bytes)),
-                             (rows, cols) -> if !pty.ended() then noted(errors, pty.resize(rows, cols)),
+                             bytes -> if !pty.ended() then noted(unsent, pty.write(bytes)),
+                             (rows, cols) -> if !pty.ended() then noted(unsent, pty.resize(rows, cols)),
                              on_open, on_hover, on_copy, on_paste)
 
-    Ok(Shell(view, pty, 0, errors))
+    Ok(Shell(view, pty, 0, unsent, None))
 end open_shell
 
-private noted(errors: Buf[IoError], r: Result[unit, IoError]) = r match
+// The first failure says why; a program that has gone would fail every keystroke after it.
+private noted(unsent: Buf[IoError], r: Result[unit, IoError]) = r match
     Ok(_) -> ()
-    Err(e) -> errors.push(e)
+    Err(e) -> if unsent.len() == 0 then unsent.push(e)

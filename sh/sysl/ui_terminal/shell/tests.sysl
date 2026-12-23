@@ -115,8 +115,71 @@ unpainted()
 
     s.tick()
     assert(s.arrived == 0, "nothing more")
-    s.close()
+    s.close().unwrap()
 end unpainted
+
+// Frames until the program has closed its terminal, answering whether it did.
+private over(s: &Shell) -> bool
+    val deadline = monotonic() + seconds(10)
+
+    while monotonic() < deadline
+        if !s.tick() then return true
+
+        sleep(millis(5))
+
+    false
+end over
+
+@test("a size that cannot be sent is reported apart, and what the program wrote is still read")
+write_failure_reads_on()
+    val s = open_shell(3, "/bin/sh", ["-c", "echo last-words"]).unwrap()
+
+    sleep(millis(300))
+    assert(s.write_failure().is_none(), "nothing yet")
+
+    // A terminal holds 65535 columns at most, so the program cannot be told of more.
+    s.resize(2, 70000)
+    assert(s.write_failure().is_some(), "refused")
+    assert(over(s), "ended")
+    assert(s.view.term.text(0).contains("last-words"), "its output was read")
+    assert(s.failure().is_none(), "reading did not fail")
+
+    val first = s.write_failure()
+
+    s.resize(2, 80000)
+    assert(s.write_failure() == first, "the first one is kept")
+end write_failure_reads_on
+
+@test("typing at a program that has ended with output unread loses none of it")
+typed_after_end()
+    val s = open_shell(3, "/bin/sh", ["-c", "stty -echo; echo last-words"]).unwrap()
+    var c = recorder()
+
+    sleep(millis(300))
+
+    // Nothing has been read, so the view does not know the program has gone.
+    c.take_focus(3)
+    c.key(typed("x"))
+    render(s.view, &c, Rect(0, 0, 330, 80))
+    assert(over(s), "ended")
+    assert(s.view.term.text(0).contains("last-words"), "its output was read")
+    assert(s.failure().is_none(), "reading did not fail")
+end typed_after_end
+
+@test("typing at a program that has closed its end is not a failure to read it")
+typed_at_nothing()
+    val s = open_shell(3, "/bin/sh", ["-c", "exec cat </dev/null"]).unwrap()
+    var c = recorder()
+
+    sleep(millis(300))
+    c.take_focus(3)
+
+    // macOS refuses this with `EIO`; Linux may take it and drop it.
+    c.key(typed("x"))
+    render(s.view, &c, Rect(0, 0, 330, 80))
+    assert(over(s), "ended")
+    assert(s.failure().is_none(), "reading did not fail")
+end typed_at_nothing
 
 @test("a program that does not exist is an error")
 no_program() = assert(open_shell(3, "/no/such/program").is_err(), "refused")

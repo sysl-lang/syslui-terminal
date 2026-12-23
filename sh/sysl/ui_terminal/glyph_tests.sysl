@@ -1,0 +1,124 @@
+module sh.sysl.ui_terminal
+@tests
+
+import sh.sysl.plutovg
+import sh.sysl.ui.{FallbackFont, PlutoCanvas, Rect, fallback_font, pluto_canvas, render}
+import sh.sysl.vterm.{Terminal, terminal}
+import sysl.buf.{Buf, buf}
+import sysl.fs.read_bytes
+
+// Real glyphs: a character from a fallback face is kept to its cells, in a run's place and under the
+// cursor. What the view drew is compared with what `text_in` draws in the same cell, so the pictures
+// stand whatever the faces' measures are.
+//
+// **The faces are macOS's**, and the tests pass without looking anywhere that does not have them.
+
+private const FACE: string = "/System/Library/Fonts/Menlo.ttc"
+private const SPARE: string = "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"
+
+private const INK: u32 = 0xE6E8EF
+private const GROUND: u32 = 0x22262F
+
+private const W: int = 200
+private const H: int = 100
+
+private struct Picture
+    s: &plutovg.Surface
+    c: PlutoCanvas
+
+private picture(spare: []const u8) -> Picture
+    val s = plutovg.surface(W, H).unwrap()
+    val fallbacks: Buf[&FallbackFont] = buf()
+
+    fallbacks.push(fallback_font(() -> Some(spare), 0))
+
+    Picture(s, pluto_canvas(plutovg.canvas(s).unwrap(), plutovg.font(FACE).unwrap(), 30.0,
+                            fallbacks = fallbacks.view()))
+end picture
+
+// Whether two pictures agree on every pixel of `r`.
+private alike(a: &plutovg.Surface, b: &plutovg.Surface, r: Rect) -> bool
+    val x = a.data()
+    val y = b.data()
+    val row = usize(a.stride())
+
+    for j in r.y..<r.y + r.h
+        for i in r.x * 4..<(r.x + r.w) * 4
+            val at = usize(j) * row + usize(i)
+
+            if x[at] != y[at] then return false
+
+    true
+end alike
+
+// The view shown "漢" with the cursor hidden or on it, against the character fitted to the same two
+// cells and against it drawn at its own advance.
+private check(cursor: bool)
+    val spare = read_bytes(SPARE) match
+        Ok(b) -> b
+        Err(_) -> return
+
+    var shown = picture(spare)
+    val view = terminal_view(terminal(3, 6), 7, b -> ())
+
+    view.feed((if cursor then "漢\r" else "\x1b[?25l漢").bytes)
+
+    if cursor then shown.c.take_focus(7)
+
+    render(view, &shown.c, Rect(0, 0, W, H))
+
+    var fitted = picture(spare)
+    var loose = picture(spare)
+    var rule = ""
+
+    for _ in 0..<1024
+        rule = rule + "M"
+
+    // As the view measures a column.
+    val advance = real(fitted.c.text_size(rule).w) / 1024.0
+    val box = Rect(0, 0, int(2.0 * advance + 0.5), fitted.c.text_size("M").h)
+
+    fitted.c.fill(box, if cursor then INK else GROUND)
+    fitted.c.ink(if cursor then GROUND else INK)
+    fitted.c.text_in(box, "漢")
+    loose.c.fill(box, if cursor then INK else GROUND)
+    loose.c.ink(if cursor then GROUND else INK)
+    loose.c.text(box, "漢")
+
+    assert(!alike(fitted.s, loose.s, box), "the two ways tell apart")
+    assert(alike(shown.s, fitted.s, box), "fitted to its cells")
+end check
+
+// The recorder measures by bytes, so every such character is by itself to it: a real face is what
+// gives a separator the width of a cell.
+@test("a Powerline separator is by itself where its face makes it a cell wide, and its neighbours are not")
+separators_alone()
+    val spare = read_bytes(SPARE) match
+        Ok(b) -> b
+        Err(_) -> return
+
+    var p = picture(spare)
+    val t: &Terminal = terminal(1, 12)
+
+    // U+E0AF and U+E0C0 are the characters either side of the separators' range.
+    t.feed("a\u{E0B0}b\u{E0BF}c\u{E0AF}d\u{E0C0}".bytes)
+
+    var known = faces("MMMMMMMM")
+    val laid = lay(&p.c, t, t.visible_row(0), Look(INK, GROUND, dark_palette(), false), &known)
+    var got = ""
+
+    for piece in laid.pieces
+        if piece.text == "\u{E0B0}" || piece.text == "\u{E0BF}"
+            assert(piece.alone && piece.width == 1, "by itself")
+            got = got + "|"
+        else
+            assert(!piece.text.contains("\u{E0B0}") && !piece.text.contains("\u{E0BF}"), "in no run")
+
+    assert(got == "||", s"both separators: ${got}")
+end separators_alone
+
+@test("a character from another face is kept to its cells")
+fallback_piece_fitted() = check(false)
+
+@test("the cursor's character from another face is kept to its cells")
+fallback_cursor_fitted() = check(true)

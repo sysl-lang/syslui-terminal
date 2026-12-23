@@ -21,6 +21,10 @@ private[ui_terminal] struct Piece
     color: u32
     style: FontStyle
 
+    // A character drawn by itself, which is kept to its own cells whatever face it comes from. A run
+    // is not: one character of another face would move the whole run.
+    alone: bool
+
 private[ui_terminal] enum Mark
     Ground
     Under
@@ -99,6 +103,9 @@ end Faces
 
 private[ui_terminal] faces(rule: string) -> Faces = Faces(rule, [false; 4], [false; 4])
 
+// The Powerline separators, which meet the cells beside them and so are fitted to their own.
+private separator(cp: u32) -> bool = cp >= 0xE0B0 && cp <= 0xE0BF
+
 // Whether a character takes exactly one cell in the face it is drawn in, so that it can share a
 // run. **A character the face lacks comes from another one, whose advance is its own**, and a style
 // whose face is off the grid has no run at all; drawn by itself a character cannot push what follows
@@ -159,14 +166,14 @@ private[ui_terminal] lay(c: *Canvas, t: &Terminal, r: Row, look: Look, faces: *F
 
         val s = t.cell_text(cell)
         val cut = style_of(f)
-        val alone = w == 2 || cell.extra > 0 || !regular(c, faces, cell.cp, s, cut)
+        val alone = w == 2 || cell.extra > 0 || separator(cell.cp) || !regular(c, faces, cell.cp, s, cut)
 
         if text.len() > 0 && (alone || fg != color || cut != style)
-            pieces.push(Piece(from, to - from, joined(text, solid), color, style))
+            pieces.push(Piece(from, to - from, joined(text, solid), color, style, false))
             text = buf()
 
         if alone
-            pieces.push(Piece(x, w, s, fg, cut))
+            pieces.push(Piece(x, w, s, fg, cut, true))
             continue
 
         if text.len() == 0
@@ -178,7 +185,7 @@ private[ui_terminal] lay(c: *Canvas, t: &Terminal, r: Row, look: Look, faces: *F
         solid = text.len()
         to = x + 1
 
-    if text.len() > 0 then pieces.push(Piece(from, to - from, joined(text, solid), color, style))
+    if text.len() > 0 then pieces.push(Piece(from, to - from, joined(text, solid), color, style, false))
 
     Laid(r.cells, was, marks_on(t, r.cells), bars, pieces)
 end lay

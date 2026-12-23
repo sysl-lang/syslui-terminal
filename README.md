@@ -35,7 +35,8 @@ waits, and `arrived` is how many bytes it showed. The terminal needs a monospace
 | `resize(rows, cols)` | for a view that is not being painted; a painted one sets the size itself |
 | `write(bytes)` | typed input |
 | `pid()`, `fd()` | the program's process, the terminal's descriptor |
-| `kill(signal)`, `status()`, `failure()`, `close()` | a signal (`TERM`), how it ended, what went wrong, hang up |
+| `failure()`, `write_failure()` | why the program can no longer be read; the first input or size that could not be sent, which does not stop the reading |
+| `kill(signal)`, `status()`, `close()` | a signal (`TERM`), how it ended, hang up |
 
 ## The view by itself
 
@@ -106,6 +107,9 @@ view.feed(output)
 
   view.highlight(found.view(), int(found.len()) - 1)
   ```
+
+  Highlights stay on their text over a new size, so the frame that finds one draws them; the search
+  then reads the new lines.
 - **Keys.** ⌘C and ⌘V, or Ctrl-Shift-C and Ctrl-Shift-V, copy and paste. Ctrl-C is the program's.
   Shift-PageUp and Shift-PageDown go through the scrollback, and typing returns to the newest line.
 - **The mouse** goes to a program that asked for it; Shift takes it back. The wheel scrolls back

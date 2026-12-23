@@ -62,6 +62,155 @@ private[ui_terminal] shines(t: &Terminal, ranges: []const TextRange, current: in
     Shines(all, longest, t.numbering())
 end shines
 
+// ## A new size
+//
+// **A reflow makes new rows and renumbers the lines, and keeps the characters written and their
+// order.** So an end of a range is held as how many of them there are from it to the newest, which
+// also stands when the oldest lines are dropped to keep the scrollback within its limit. Cells
+// nothing was written on are not counted: a reflow adds and trims those.
+
+private[ui_terminal] struct Held
+    // Written cells from the range's first on, and from just past its last on.
+    from: u64
+    to: u64
+    current: bool
+
+private written(c: Cell) -> bool = c.cp != 0 && c.width != 0
+
+// The written cells on each line of `t` and on every one after it, with a 0 past the last.
+private counts(t: &Terminal) -> Buf[u64]
+    val n = t.line_count()
+    val out: Buf[u64] = buf()
+
+    for _ in 0..n
+        out.push(0u64)
+
+    var a = n
+
+    while a > 0
+        a -= 1
+
+        var here = 0u64
+
+        for c in t.line(a).cells
+            if written(c) then here += 1
+
+        out[usize(a)] = out[usize(a + 1)] + here
+
+    out
+end counts
+
+// The written cells from column `col` of line `a` on.
+private after(t: &Terminal, count: Buf[u64], a: int, col: int) -> u64
+    val cells = t.line(a).cells
+    var n = count[usize(a)]
+
+    for x in 0..<int(cells.len())
+        if x >= col then break
+        if written(cells[usize(x)]) then n -= 1
+
+    n
+end after
+
+// The written cell with `n` of them from it on, as its line, its column and the column past it.
+private nth_last(t: &Terminal, count: Buf[u64], n: u64) -> Option[(int, int, int)]
+    if n == 0 || n > count[0] then return None
+
+    var lo = 0
+    var hi = t.line_count() - 1
+
+    // The last line with at least `n` from its start on.
+    while lo < hi
+        val mid = lo + (hi - lo + 1) / 2
+
+        if count[usize(mid)] >= n then lo = mid else hi = mid - 1
+
+    val cells = t.line(lo).cells
+    var left = count[usize(lo)]
+
+    for x in 0..<int(cells.len())
+        val c = cells[usize(x)]
+
+        if !written(c) then continue
+        if left == n then return Some((lo, x, x + (if c.width == 2 then 2 else 1)))
+
+        left -= 1
+
+    None
+end nth_last
+
+private held(t: &Terminal, s: Shines) -> Buf[Held]
+    val out: Buf[Held] = buf()
+    val count = counts(t)
+
+    for h in s.all
+        line_of(t, h) match
+            Some(a) ->
+                val last = a + int(h.to - h.from)
+                val b = if last < t.line_count() then last else t.line_count() - 1
+                val from = after(t, count, a, h.from_col)
+                val to = after(t, count, b, h.to_col)
+
+                // One on no written cell has nothing to be found by.
+                if from > to then out.push(Held(from, to, h.current))
+            None -> ()
+
+    out
+end held
+
+// `t` made `rows` by `cols`, and what of `s` it still keeps.
+//
+// **The alternate screen is cut or padded rather than reflowed**, so a range there stays on its row
+// and columns. The scrollback behind it is reflowed with a screen that cannot be seen, so the ranges
+// in it are let go.
+private[ui_terminal] resized(t: &Terminal, s: Shines, rows: int, cols: int) -> Shines
+    if s.all.len() == 0 || s.numbering != t.numbering()
+        t.resize(rows, cols)
+        return no_shines()
+
+    val ranges: Buf[TextRange] = buf()
+    var current = -1
+
+    if t.on_alt
+        val old = t.scrollback_len()
+        val kept: Buf[(int, Shine)] = buf()
+
+        for h in s.all
+            line_of(t, h) match
+                Some(a) -> if a >= old then kept.push((a - old, h))
+                None -> ()
+
+        t.resize(rows, cols)
+
+        val top = t.scrollback_len()
+
+        for (row, h) in kept
+            val last = row + int(h.to - h.from)
+            val end_row = if last < t.rows then last else t.rows - 1
+            val end_col = if last < t.rows && h.to_col < t.cols then h.to_col else t.cols
+
+            if row < t.rows && (end_row > row || end_col > h.from_col)
+                if h.current then current = int(ranges.len())
+
+                ranges.push(TextRange(top + row, h.from_col, top + end_row, end_col))
+    else
+        val kept = held(t, s)
+
+        t.resize(rows, cols)
+
+        val count = counts(t)
+
+        for h in kept
+            (nth_last(t, count, h.from), nth_last(t, count, h.to + 1)) match
+                (Some((a, x, _)), Some((b, _, y))) ->
+                    if h.current then current = int(ranges.len())
+
+                    ranges.push(TextRange(a, x, b, y))
+                _ -> ()
+
+    shines(t, ranges.view(), current)
+end resized
+
 // The line a range begins on now, or `None` when its row is not where a view could show it.
 private line_of(t: &Terminal, s: Shine) -> Option[int]
     val dropped = t.lines_dropped()

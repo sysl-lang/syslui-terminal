@@ -54,8 +54,23 @@ moved to other text.
 so they are not each looked for every frame: they are kept in order of `lines_dropped() + line`, the
 ones near the view are found by halving, and each is checked against its row, which is looked for
 on the screen if a scroll region moved it. A highlight is on cells, not on text: a program that
-writes over them keeps the mark until the owner highlights again. A new size or a reset renumbers the
-lines, and lets them all go.
+writes over them keeps the mark until the owner highlights again. A reset lets them all go.
+
+**Highlights are carried over a new size.** A painted view learns its size inside the frame that draws
+it, after the owner's turn, and a search answers nothing until it has read the new lines, so telling
+the owner could not fill that frame. The view carries them: a reflow keeps the written characters and
+their order, so each end is held as the number of written cells from it to the newest, which also
+stands when the oldest lines are trimmed. The alternate screen is cut rather than reflowed, so a range
+on it stays on its cells; the scrollback behind it is reflowed with a screen that cannot be seen, so
+ranges there are let go.
+
+**A character drawn by itself is kept to its cells** (`Canvas.text_in`), as is the cursor's; a run is
+drawn with `text`, since fitting it would move all of it for one character from another face. The
+Powerline separators are always by themselves.
+
+**A failure to send does not stop `Shell` reading.** A program that has ended refuses input while what
+it wrote last is still unread. Linux ends such a terminal's output with `EIO`, which `vterm.pty` takes
+as its end.
 
 **Highlights are the theme's warning colour** mixed into the ground, so neither is the selection's:
 35 parts in 100, and 65 with a ring for the current one. They are drawn over the selection, so that a

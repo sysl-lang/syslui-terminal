@@ -217,20 +217,153 @@ highlights_move()
     m.out("\x1b[?1049l")
     assert(m.filled(0, 2, 4, FOUND), m.dump())
 
-@test("a new size or a reset lets every highlight go")
+@test("a reset lets every highlight go, and a new size after it brings none back")
 highlights_dropped()
     val m = marks()
 
     m.out("mark")
     m.view.highlight(one(0, 0, 0, 4).view())
-    m.w += 16
-    m.paint()
-    assert(m.used(FOUND) == 0, m.dump())
-    m.view.highlight(one(0, 0, 0, 4).view())
     m.paint()
     assert(m.used(FOUND) == 1, m.dump())
     m.out("\x1bcmark")
     assert(m.used(FOUND) == 0, m.dump())
+    m.w += 16
+    m.paint()
+    assert(m.used(FOUND) == 0, m.dump())
+
+// ## A new size
+//
+// `wide` paints the view at another width, and the one frame that finds the size is what is read.
+
+private wide(m: &Marks, cols: int)
+    m.w = cols * 8 + 10
+    m.paint()
+
+@test("the frame that finds a new size draws the highlights on their text, narrower and wider")
+highlights_reflow()
+    val m = marks()
+
+    m.out("hello world")
+    m.view.highlight(one(0, 6, 1, 1).view(), 0)
+    m.paint()
+    assert(m.filled(6, 0, 4, CURRENT) && m.filled(0, 1, 1, CURRENT), m.dump())
+    wide(m, 6)
+    assert(m.filled(0, 1, 5, CURRENT) && m.used(CURRENT) == 1, m.dump())
+    wide(m, 4)
+    assert(m.filled(2, 1, 2, CURRENT) && m.filled(0, 2, 3, CURRENT) && m.used(CURRENT) == 2, m.dump())
+    wide(m, 11)
+    assert(m.filled(6, 0, 5, CURRENT) && m.used(CURRENT) == 1, m.dump())
+
+@test("highlights keep to wide characters over the cells a reflow pads with")
+highlights_reflow_wide()
+    val m = marks()
+
+    m.out("abc漢字de")
+    m.view.highlight(one(0, 5, 0, 7).view(), 0)
+    wide(m, 4)
+    assert(m.filled(2, 1, 2, CURRENT) && m.used(CURRENT) == 1, m.dump())
+    wide(m, 10)
+
+    // `vterm` leaves the padding in the line, so the second character is a column further on.
+    assert(m.filled(6, 0, 2, CURRENT) && m.used(CURRENT) == 1, m.dump())
+
+@test("highlights follow their lines into the scrollback and back when the height changes")
+highlights_reflow_height()
+    val m = marks()
+
+    m.out("one\r\ntwo\r\nsix")
+    m.view.highlight(one(0, 0, 0, 3).view())
+    m.view.resize(2, 10)
+    m.view.term.scroll_view(1)
+    m.c.ops.clear()
+    assert(m.view.term.scrollback_len() == 1, "one went up")
+    m.view.resize(5, 10)
+    m.paint()
+    assert(m.filled(0, 0, 3, FOUND), m.dump())
+
+@test("a highlight whose line a narrower size trims from the scrollback goes, and the others stay")
+highlights_reflow_trimmed()
+    val m = marks(3)
+
+    m.out("aaaaaaaa\r\nbbbbbbbb\r\ncccccccc\r\ndddddddd\r\neeeeeeee\r\nffffffff\r\ngggggggg")
+
+    val ranges: Buf[TextRange] = buf()
+
+    ranges.push(TextRange(0, 0, 0, 8))
+    ranges.push(TextRange(6, 0, 6, 8))
+    m.view.highlight(ranges.view(), 1)
+    wide(m, 4)
+    // The cursor, after a row filled to its end, has the row below.
+    assert(m.filled(0, 2, 4, CURRENT) && m.filled(0, 3, 4, CURRENT), m.dump())
+    m.view.term.scroll_view(100)
+    m.paint()
+    assert(m.used(FOUND) == 0, m.dump())
+
+@test("a highlight on cells nothing was written on goes with a new size, and one past its text is cut to it")
+highlights_reflow_blank()
+    val m = marks()
+
+    m.out("mark\r\n\r\nx")
+
+    val ranges: Buf[TextRange] = buf()
+
+    ranges.push(TextRange(0, 2, 0, 10))
+    ranges.push(TextRange(1, 0, 1, 4))
+    ranges.push(TextRange(2, 3, 2, 6))
+    m.view.highlight(ranges.view(), 2)
+    wide(m, 12)
+    assert(m.filled(2, 0, 2, FOUND) && m.used(FOUND) == 1 && m.used(CURRENT) == 0, m.dump())
+
+@test("a new size on the alternate screen keeps its highlights in place, and lets the scrollback's go")
+highlights_reflow_alternate()
+    val m = marks()
+
+    m.out("old\r\n\r\n\r\n\r\n\r\n\r\n")
+    m.out("\x1b[?1049h\x1b[H0123456789\x1b[5;1Hlast")
+
+    val top = m.view.term.scrollback_len()
+    val ranges: Buf[TextRange] = buf()
+
+    ranges.push(TextRange(0, 0, 0, 3))
+    ranges.push(TextRange(top, 2, top, 9))
+    ranges.push(TextRange(top + 4, 0, top + 4, 4))
+    m.view.highlight(ranges.view(), 1)
+    wide(m, 6)
+    assert(m.filled(2, 0, 4, CURRENT) && m.filled(0, 4, 4, FOUND), m.dump())
+
+    // A shorter screen cuts the last row off.
+    m.view.resize(3, 6)
+    m.view.resize(5, 6)
+    m.paint()
+    assert(m.filled(2, 0, 4, CURRENT) && m.used(FOUND) == 0, m.dump())
+    m.out("\x1b[?1049l")
+    m.view.term.scroll_view(100)
+    m.paint()
+    assert(m.used(FOUND) == 0 && m.used(CURRENT) == 0, m.dump())
+
+@test("very many highlights are all there after a new size")
+highlights_reflow_many()
+    val m = marks(3000)
+
+    for _ in 0..<2000
+        m.view.feed("hit\r\n".bytes)
+
+    var q = search("hit")
+
+    while q.step(&*m.view.term)
+        ()
+
+    m.view.highlight(q.ranges(&*m.view.term).view(), 1999)
+    wide(m, 2)
+    // Each is over two rows now.
+    assert(m.used(FOUND) == 2 && m.used(CURRENT) == 2, m.dump())
+    wide(m, 10)
+    assert(m.used(FOUND) == 3 && m.used(CURRENT) == 1, m.dump())
+
+    // At 2 columns the oldest were trimmed; every line still kept is marked.
+    m.view.term.scroll_view(100000)
+    m.paint()
+    assert(m.used(FOUND) == 5, m.dump())
 
 @test("ranges out of order are all drawn, and ones that are nowhere are left out")
 highlights_any_order()

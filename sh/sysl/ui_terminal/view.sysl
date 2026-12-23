@@ -191,8 +191,9 @@ struct TerminalView
     /** Marks each of `ranges` behind its text, and the one at index `current` more strongly, in
      * place of what was marked before. The lines are numbered as `Terminal.line` numbers them now,
      * which is what `vterm`'s `Search.ranges` answers. Each follows its text as output scrolls it,
-     * and is let go with its row, or by a new size or a reset. Text a program writes over keeps the
-     * mark, so a search is highlighted again after output.
+     * and over a new size given by `resize` or by painting, and is let go with its row or by a
+     * reset. A new size on the alternate screen lets go of the ones in the scrollback. Text a program
+     * writes over keeps the mark, so a search is highlighted again after output.
      */
     highlight(*self, ranges: []const TextRange, current: int = -1)
         self.shining = shines(self.term, ranges, current)
@@ -211,7 +212,9 @@ struct TerminalView
             // Reflowing makes new rows, so nothing a selection was pinned to is left.
             self.has = false
             self.pressing = false
-            self.term.resize(rows, cols)
+
+            // The highlights are carried over, so that the frame which finds the new size draws them.
+            self.shining = resized(self.term, self.shining, rows, cols)
 
         if rows != self.told_rows || cols != self.told_cols
             self.told_rows = rows
@@ -799,7 +802,9 @@ struct TerminalView
         for p in l.pieces
             c.push_font_style(p.style)
             c.ink(p.color)
-            c.text(Rect(self.x_of(p.col), y, self.x_of(p.col + p.width) - self.x_of(p.col), h), p.text)
+            val box = Rect(self.x_of(p.col), y, self.x_of(p.col + p.width) - self.x_of(p.col), h)
+
+            if p.alone then c.text_in(box, p.text) else c.text(box, p.text)
             c.unink()
             c.pop_font_style()
 
@@ -848,7 +853,7 @@ struct TerminalView
             if cell.cp != 0 && cell.cp != 0x20 && cell.pen.flags & vterm.hidden == 0
                 c.push_font_style(style_of(cell.pen.flags))
                 c.ink(self.look.base)
-                c.text(box, t.cell_text(cell))
+                c.text_in(box, t.cell_text(cell))
                 c.unink()
                 c.pop_font_style()
     end caret
