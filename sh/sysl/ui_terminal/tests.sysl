@@ -1,0 +1,835 @@
+module sh.sysl.ui_terminal
+
+import sh.sysl.ui.{Canvas, Cursor, Key, Modifiers, Overlay, PointerButton, Press, Recorder, Rect, Size,
+                   View, light, press, recorder, render, spacer, typed}
+import sh.sysl.vterm.{Terminal, terminal}
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8
+
+// The view driven headlessly: a frame painted into a recorder, events sent to it, and what was drawn
+// and what was sent read back.
+//
+// The recorder's face is 8 by 16, so a view 90 wide and 80 high, ten of it the scrollbar's, is 5 rows
+// of 10 columns. **It is placed at (100, 40)**, so that a forgotten origin shows.
+
+private const X: int = 100
+private const Y: int = 40
+
+private const DARK_INK: u32 = 0xE6E8EF
+private const DARK_GROUND: u32 = 0x22262F
+private const SELECTION: u32 = 0x2F4A73
+
+private val SHIFT = Modifiers(true, false, false, false)
+
+// The shortcut key, which is Command on a Mac and Ctrl elsewhere: both are held.
+private val COMMAND = Modifiers(false, true, false, true)
+
+// A view, the canvas it is painted on, and everything it has said.
+private struct Bench
+    view: &TerminalView
+    c: Recorder
+    w: int
+    h: int
+    sent: Buf[string]
+    said: Buf[string]
+
+    // One frame, forgetting the last one's drawing.
+    paint(*self)
+        self.c.ops.clear()
+        render(self.view, &self.c, Rect(X, Y, self.w, self.h))
+
+    // The bytes sent since this was last asked, with ESC written `^[`.
+    took(*self) -> string
+        var all = ""
+
+        for s in self.sent
+            all = all + s
+
+        self.sent.clear()
+        all.replace_all("\x1b", "^[")
+    end took
+
+    // What the other callbacks have said since this was last asked, one after another.
+    heard(*self) -> string
+        var all = ""
+
+        for s in self.said
+            all = all + s + ";"
+
+        self.said.clear()
+        all
+    end heard
+
+    out(*self, s: string)
+        self.view.feed(s.bytes)
+        self.paint()
+
+    key(*self, p: Press)
+        self.c.key(p)
+        self.paint()
+
+    // The pointer at a point of the grid, in columns and rows with halves allowed.
+    at(self, col: real, row: real) -> (int, int) = (X + int(col * 8.0), Y + int(row * 16.0))
+
+    hover(*self, col: real, row: real)
+        val (x, y) = self.at(col, row)
+
+        self.c.point(x, y, self.c.down)
+        self.paint()
+
+    down(*self, col: real, row: real, n: int = 1)
+        val (x, y) = self.at(col, row)
+
+        self.c.press(x, y, PointerButton.Primary)
+        self.c.counted(n)
+        self.paint()
+
+    up(*self, col: real, row: real)
+        val (x, y) = self.at(col, row)
+
+        self.c.let_go(x, y, PointerButton.Primary)
+        self.paint()
+
+    click(*self, col: real, row: real, n: int = 1)
+        self.down(col, row, n)
+        self.up(col, row)
+
+    drag(*self, c0: real, r0: real, c1: real, r1: real, n: int = 1)
+        self.down(c0, r0, n)
+        self.hover(c1, r1)
+        self.up(c1, r1)
+
+    // Whether the last frame drew this operation.
+    drew(self, op: string) -> bool
+        for s in self.c.ops
+            if s == op then return true
+
+        false
+    end drew
+
+    // Whether it drew `text` at a cell in `color`: an `ink` and the `text` it tints.
+    wrote(self, col: int, row: int, text: string, color: u32) -> bool
+        val v = self.c.ops.view()
+
+        for i in 1..<v.len
+            if v[i - 1] == s"ink #${color}" && v[i].starts_with(s"text ${X + col * 8},${Y + row * 16} ") &&
+               v[i].ends_with(s"'${text}'") then return true
+
+        false
+    end wrote
+
+    // Whether it filled `width` cells from a cell, whole or as a line `down` from their top.
+    filled(self, col: int, row: int, width: int, color: u32) -> bool =
+        self.drew(s"fill ${X + col * 8},${Y + row * 16} ${width * 8}x16 #${color}")
+
+    lined(self, col: int, row: int, width: int, down: int, color: u32) -> bool =
+        self.drew(s"fill ${X + col * 8},${Y + row * 16 + down} ${width * 8}x1 #${color}")
+
+    // How many runs of text it drew.
+    texts(self) -> int
+        var n = 0
+
+        for s in self.c.ops
+            if s.starts_with("text ") then n += 1
+
+        n
+    end texts
+
+    dump(self) -> string = self.c.dump()
+end Bench
+
+private bench(rows: int = 5, cols: int = 10, back: int = 100) -> &Bench
+    val sent: Buf[string] = buf()
+    val said: Buf[string] = buf()
+    val v = terminal_view(terminal(24, 80, back), 7, b -> sent.push(from_utf8(b).unwrap()),
+                          (r, c) -> said.push(s"size ${r}x${c}"), u -> said.push("open " + u),
+                          u -> said.push("hover " + u), t -> said.push("copy " + t),
+                          () -> said.push("paste?"))
+    val b: &Bench = Bench(v, recorder(), cols * 8 + 10, rows * 16, sent, said)
+
+    b.paint()
+    b.heard()
+    b
+end bench
+
+// The same, with the keyboard.
+private focused(rows: int = 5, cols: int = 10, back: int = 100) -> &Bench
+    val b = bench(rows, cols, back)
+
+    b.c.take_focus(7)
+    b.paint()
+    b.took()
+    b
+end focused
+
+private same(got: string, want: string) = assert(got == want, s"got '${got}', want '${want}'")
+
+// ## The grid
+
+@test("one colour is one run, blanks inside it included, and nothing is drawn after the text")
+runs()
+    val b = bench()
+
+    b.out("ab cd\x1b[31mef\x1b[0mg")
+    assert(b.wrote(0, 0, "ab cd", DARK_INK), b.dump())
+    assert(b.wrote(5, 0, "ef", 0xE06C75), b.dump())
+    assert(b.wrote(7, 0, "g", DARK_INK), b.dump())
+    assert(b.texts() == 3, b.dump())
+
+@test("the 256 colours: the bright half, the cube, whose steps are uneven, and the greys")
+indexed_colors()
+    val b = bench()
+
+    b.out("\x1b[92ma\x1b[38;5;60mb\x1b[38;5;17mc\x1b[38;5;244md\x1b[38;2;1;2;3me")
+    assert(b.wrote(0, 0, "a", 0xACDD92), b.dump())
+    assert(b.wrote(1, 0, "b", 0x5F5F87), b.dump())
+    assert(b.wrote(2, 0, "c", 0x00005F), b.dump())
+    assert(b.wrote(3, 0, "d", 0x808080), b.dump())
+    assert(b.wrote(4, 0, "e", 0x010203), b.dump())
+
+@test("a background is one fill, under blanks too, and the default one is not drawn")
+backgrounds()
+    val b = bench()
+
+    b.out("x\x1b[48;2;9;8;7ma b\x1b[0my")
+    assert(b.filled(1, 0, 3, 0x090807), b.dump())
+    assert(!b.filled(0, 0, 1, DARK_GROUND), b.dump())
+
+@test("inverse exchanges the two, the defaults among them")
+inverted()
+    val b = bench()
+
+    b.out("\x1b[7ma\x1b[31;44mb")
+    assert(b.wrote(0, 0, "a", DARK_GROUND) && b.filled(0, 0, 1, DARK_INK), b.dump())
+    assert(b.wrote(1, 0, "b", 0x61AFEF) && b.filled(1, 0, 1, 0xE06C75), b.dump())
+
+@test("the whole screen reversed changes its ground, and inverse on it is the right way round")
+reversed_screen()
+    val b = bench()
+
+    b.out("\x1b[?5ha\x1b[7mb")
+    assert(b.drew(s"fill ${X},${Y} 90x80 #${DARK_INK}"), b.dump())
+    assert(b.wrote(0, 0, "a", DARK_GROUND) && b.wrote(1, 0, "b", DARK_INK), b.dump())
+
+@test("bold brightens a base colour, faint is halfway to what is behind it, hidden is not drawn")
+weights()
+    val b = bench()
+
+    b.out("\x1b[1;34ma\x1b[0;2;38;2;200;100;0;48;2;0;0;100mb\x1b[0;8mc")
+    assert(b.wrote(0, 0, "a", 0x8CC8FF), b.dump())
+    assert(b.wrote(1, 0, "b", 0x643232), b.dump())
+    assert(b.texts() == 2, b.dump())
+
+@test("underline, double, strike and overline are each at their own height, in the colour asked for")
+lines()
+    val b = bench()
+
+    b.out("\x1b[4mab\x1b[0;21mc\x1b[0;9md\x1b[0;53me\x1b[0;4;58;2;1;2;3mf")
+    assert(b.lined(0, 0, 2, 14, DARK_INK), b.dump())
+    assert(b.lined(2, 0, 1, 13, DARK_INK) && b.lined(2, 0, 1, 15, DARK_INK), b.dump())
+    assert(b.lined(3, 0, 1, 8, DARK_INK), b.dump())
+    assert(b.lined(4, 0, 1, 0, DARK_INK), b.dump())
+    assert(b.lined(5, 0, 1, 14, 0x010203), b.dump())
+
+@test("a wide character takes two columns of its own, and what follows it is on the grid")
+wide_cells()
+    val b = bench()
+
+    b.out("a漢b")
+    assert(b.drew(s"text ${X + 8},${Y} 16x16 '漢'"), b.dump())
+    assert(b.wrote(3, 0, "b", DARK_INK), b.dump())
+
+@test("a combining mark is drawn with its letter, one added later included")
+combining()
+    val b = bench()
+
+    b.out("xe\u{301}y")
+    assert(b.wrote(1, 0, "e\u{301}", DARK_INK) && b.wrote(2, 0, "y", DARK_INK), b.dump())
+
+    b.out("\x1b[1;3H\u{302}")
+    assert(b.wrote(1, 0, "e\u{301}\u{302}", DARK_INK), b.dump())
+
+@test("a light theme takes the light palette, and a caller's own takes the place of either")
+palettes()
+    val b = bench()
+
+    b.c.look = light()
+    b.out("\x1b[31mr")
+    assert(b.wrote(0, 0, "r", 0xC0242E), b.dump())
+
+    val mine = dark_palette()
+
+    b.view.set_palettes(mine, Palette([0x111111; 16]))
+    b.paint()
+    assert(b.wrote(0, 0, "r", 0x111111), b.dump())
+
+@test("a face with a fractional advance keeps its last column on the grid")
+fractional_advance()
+    val b = bench()
+
+    // Eighty columns at 8.4 are 672 points, and at the 8 a canvas answers for one character are 640.
+    var c = Tenths(recorder())
+    val row = "0123456789012345678901234567890123456789012345678901234567890123456789012345678"
+
+    b.view.feed((row + "\x1b[31mZ").bytes)
+    b.view.paint(&c, Rect(0, 0, 682, 32))
+    same(b.heard(), "size 2x80;")
+    assert(c.to.dump().contains("text 664,0 8x16 'Z'"), c.to.dump())
+    assert(c.to.dump().contains(s"text 0,0 664x16 '${row}'"), c.to.dump())
+end fractional_advance
+
+// A recorder whose face is 8.4 points a character, rounded down to whole points as a real canvas does.
+private struct Tenths
+    to: Recorder
+
+impl Canvas for Tenths
+    fill(*self, r: Rect, color: u32, radius: int) = self.to.fill(r, color, radius)
+
+    stroke(*self, r: Rect, color: u32, width: int, radius: int, dash: int) =
+        self.to.stroke(r, color, width, radius, dash)
+
+    text(*self, r: Rect, t: string) = self.to.text(r, t)
+    clip(*self, r: Rect) = self.to.clip(r)
+    unclip(*self) = self.to.unclip()
+    ink(*self, color: u32) = self.to.ink(color)
+    unink(*self) = self.to.unink()
+    hovered(*self, r: Rect) -> bool = false
+    pressed(*self, r: Rect) -> bool = false
+    text_size(*self, s: string) -> Size = Size(int(s.len) * 84 / 10, 16)
+    hit(*self, r: Rect, f: &Fn() -> unit) = ()
+    raise_above(*self, v: &View, at: Rect) = ()
+    take_overlays(*self) -> Buf[Overlay] = buf()
+
+// ## The cursor
+
+@test("a focused cursor is a block with its character over it, an underline or a bar, as asked")
+cursor_shapes()
+    val b = focused()
+
+    b.out("ab\x1b[1;2H")
+    assert(b.filled(1, 0, 1, DARK_INK) && b.wrote(1, 0, "b", DARK_GROUND), b.dump())
+
+    b.out("\x1b[4 q")
+    assert(b.drew(s"fill ${X + 8},${Y + 14} 8x2 #${DARK_INK}") && !b.filled(1, 0, 1, DARK_INK), b.dump())
+
+    b.out("\x1b[6 q")
+    assert(b.drew(s"fill ${X + 8},${Y} 2x16 #${DARK_INK}"), b.dump())
+
+@test("an unfocused cursor is hollow, a hidden one absent, and one on a wide character is as wide")
+cursor_states()
+    val b = bench()
+
+    b.out("漢\x1b[1;1H")
+    assert(b.drew(s"stroke ${X},${Y} 16x16 #${DARK_INK} w1"), b.dump())
+
+    b.out("\x1b[?25l")
+    assert(!b.dump().contains("stroke"), b.dump())
+
+@test("the cursor goes down with its line as the view is scrolled back, and off the bottom")
+cursor_scrolled()
+    val b = bench(rows = 3)
+
+    b.out("1\r\n2\r\n3\r\n4\r\n5\x1b[1;1H")
+    b.view.term.scroll_view(1)
+    b.paint()
+    assert(b.drew(s"stroke ${X},${Y + 16} 8x16 #${DARK_INK} w1"), b.dump())
+
+    b.out("\x1b[3;1H")
+    assert(!b.dump().contains("stroke"), b.dump())
+
+// ## Size
+
+@test("the view's size is the terminal's, told once and again only when it changes")
+sizes()
+    val b = bench()
+
+    assert(b.view.term.rows == 5 && b.view.term.cols == 10, "resized")
+    b.paint()
+    same(b.heard(), "")
+
+    b.w = 8 * 12 + 10 + 7
+    b.h = 16 * 3 + 15
+    b.paint()
+    same(b.heard(), "size 3x12;")
+    assert(b.view.term.rows == 3 && b.view.term.cols == 12, "part of a cell is no cell")
+
+@test("a view with no room leaves the terminal as it was")
+no_room()
+    val b = bench()
+
+    b.out("0123456789abc")
+    b.w = 12
+    b.paint()
+    b.w = 90
+    b.h = 0
+    b.paint()
+    same(b.heard(), "")
+    assert(b.view.term.cols == 10 && b.view.term.rows == 5, "not resized")
+
+// ## Keys
+
+@test("text, special keys and their modifiers are sent as xterm sends them")
+keys()
+    val b = focused()
+
+    b.key(typed("hé"))
+    b.key(press(Key.Enter))
+    b.key(press(Key.Up))
+    b.key(press(Key.Right, ctrl = true))
+    b.key(press(Key.F(5), shift = true))
+    b.key(press(Key.Typed("x"), alt = true))
+    same(b.took(), "hé\r^[[A^[[1;5C^[[15;2~^[x")
+
+    b.out("\x1b[?1h")
+    b.key(press(Key.Up))
+    same(b.took(), "^[OA")
+
+@test("no key reaches a view without the keyboard, and a press on it takes the keyboard")
+key_focus()
+    val b = bench()
+
+    b.key(typed("a"))
+    same(b.took(), "")
+    b.click(3.5, 1.5)
+    b.key(typed("b"))
+    same(b.took(), "b")
+
+@test("Ctrl-C is the program's, selection or none; Command-C copies one, and sends nothing without")
+copy_key()
+    val b = focused()
+
+    b.out("hello")
+    b.key(press(Key.Typed("c"), cmd = true))
+    same(b.heard(), "")
+
+    b.drag(0.1, 0.5, 4.9, 0.5)
+    b.key(press(Key.Typed("c"), ctrl = true))
+    same(b.took(), "\x03")
+    same(b.heard(), "")
+
+    b.key(press(Key.Typed("c"), cmd = true))
+    b.key(press(Key.Typed("c"), ctrl = true, shift = true))
+    same(b.heard(), "copy hello;copy hello;")
+    same(b.took(), "")
+
+@test("Command-V asks for the clipboard; the paste is bracketed when that was asked for")
+pastes()
+    val b = focused()
+
+    b.key(press(Key.Typed("v"), cmd = true))
+    same(b.heard(), "paste?;")
+    b.view.paste("a\x1bb")
+    same(b.took(), "a^[b")
+    b.out("\x1b[?2004h")
+    b.view.paste("a\x1bb")
+    same(b.took(), "^[[200~ab^[[201~")
+
+@test("another Command key is the application's")
+command_keys()
+    val b = focused()
+
+    b.key(press(Key.Typed("t"), cmd = true))
+    b.key(press(Key.Left, cmd = true))
+    same(b.took() + b.heard(), "")
+
+@test("focus is reported when asked for, once a change, and when the view is not being painted")
+focus_reports()
+    val b = bench()
+
+    b.out("\x1b[?1004h")
+    b.click(1.5, 1.5)
+    b.paint()
+    same(b.took(), "^[[I")
+
+    // A press elsewhere, in a frame that paints something else.
+    b.c.point(5, 5, true)
+    render(sh.sysl.ui.spacer(), &b.c, Rect(0, 0, 50, 50))
+    same(b.took(), "^[[O")
+    b.paint()
+    same(b.took(), "")
+
+@test("what the program asked is answered")
+replies()
+    val b = bench()
+
+    b.out("ab\x1b[6n")
+    same(b.took(), "^[[1;3R")
+
+// ## The mouse
+
+@test("a program that asked has the press, the motion by cells and the release")
+mouse_reports()
+    val b = bench()
+
+    b.out("\x1b[?1002;1006h")
+    b.down(2.5, 1.5)
+    b.hover(2.9, 1.5)
+    b.hover(4.5, 2.5)
+    b.hover(50.0, 1.5)
+    b.up(50.0, 1.5)
+    same(b.took(), "^[[<0;3;2M^[[<32;5;3M^[[<32;10;2M^[[<0;10;2m")
+    assert(b.view.selected() == "", "and nothing is selected")
+
+@test("a press and its release between two frames are both reported, and so are the other buttons")
+mouse_buttons()
+    val b = bench()
+
+    b.out("\x1b[?1000;1006h")
+
+    val (x, y) = b.at(1.5, 0.5)
+
+    b.c.press(x, y, PointerButton.Primary)
+    b.c.let_go(x, y, PointerButton.Primary)
+    b.paint()
+    same(b.took(), "^[[<0;2;1M^[[<0;2;1m")
+
+    b.c.press(x, y, PointerButton.Secondary)
+    b.paint()
+    b.c.let_go(x, y, PointerButton.Secondary)
+    b.paint()
+    b.c.press(x, y, PointerButton.Middle)
+    b.paint()
+    b.c.let_go(x, y, PointerButton.Middle)
+    b.paint()
+    same(b.took(), "^[[<2;2;1M^[[<2;2;1m^[[<1;2;1M^[[<1;2;1m")
+
+@test("motion with nothing held is reported only under any-event tracking, a cell at a time")
+mouse_motion()
+    val b = bench()
+
+    b.out("\x1b[?1002;1006h")
+    b.hover(1.5, 0.5)
+    same(b.took(), "")
+    b.out("\x1b[?1003h")
+    b.hover(3.5, 0.5)
+    b.hover(3.8, 0.5)
+    same(b.took(), "^[[<35;4;1M")
+
+@test("Shift takes the mouse back from the program, for a selection")
+mouse_shift()
+    val b = bench()
+
+    b.out("\x1b[?1003;1006hhello")
+    b.took()
+    b.c.chord.keys = SHIFT
+    b.drag(0.1, 0.5, 2.9, 0.5)
+    same(b.view.selected(), "hel")
+    same(b.took(), "")
+
+// ## The selection
+
+@test("a drag selects between the nearest boundaries, either way, and is drawn under the text")
+drag_select()
+    val b = bench()
+
+    b.out("hello wor")
+    b.drag(1.2, 0.5, 4.4, 0.5)
+    same(b.view.selected(), "ell")
+    assert(b.filled(1, 0, 3, SELECTION), b.dump())
+    b.drag(4.4, 0.5, 1.2, 0.5)
+    same(b.view.selected(), "ell")
+    b.click(0.5, 2.5)
+    same(b.view.selected(), "")
+    assert(!b.dump().contains(s"#${SELECTION}"), b.dump())
+
+@test("a press that wanders less than a drag selects nothing")
+slop()
+    val b = bench()
+
+    b.out("hello")
+    b.drag(1.4, 0.5, 1.7, 0.5)
+    same(b.view.selected(), "")
+
+@test("lines the program ended are lines, trailing blanks dropped; one the terminal wrapped is one")
+select_lines()
+    val b = bench()
+
+    b.out("ab  \r\ncd\r\n0123456789xyz\r\nend")
+    b.drag(1.1, 0.5, 2.9, 4.5)
+    same(b.view.selected(), "b\ncd\n0123456789xyz\nend")
+    assert(b.filled(1, 0, 9, SELECTION) && b.filled(0, 1, 10, SELECTION) && b.filled(0, 4, 3, SELECTION),
+           b.dump())
+
+@test("a wide character is selected whole, and the column one did not fit in is not text")
+select_wide()
+    val b = bench()
+
+    b.out("a漢b")
+    b.drag(0.1, 0.5, 1.9, 0.5)
+    same(b.view.selected(), "a")
+    b.drag(0.1, 0.5, 2.1, 0.5)
+    same(b.view.selected(), "a漢")
+    b.out("\x1b[2;1H012345678漢z")
+    b.drag(0.1, 1.5, 2.9, 2.5)
+    same(b.view.selected(), "012345678漢z")
+
+@test("a double-click takes a word, through a wrapped row, and a drag from it whole words")
+select_words()
+    val b = bench()
+
+    b.out("ab /usr/local/bin (x) y")
+    b.click(5.5, 0.5, 2)
+    same(b.view.selected(), "/usr/local/bin")
+    b.click(9.5, 1.5, 2)
+    same(b.view.selected(), "x")
+    b.click(8.5, 1.5, 2)
+    same(b.view.selected(), "(")
+    b.drag(4.5, 0.5, 9.5, 1.5, 2)
+    same(b.view.selected(), "/usr/local/bin (x")
+    b.drag(5.5, 0.5, 0.5, 0.5, 2)
+    same(b.view.selected(), "ab /usr/local/bin")
+
+@test("a triple-click takes the line, all the rows it was wrapped over and no more")
+select_whole_line()
+    val b = bench()
+
+    b.out("one\r\n0123456789abc\r\ntwo")
+    b.click(1.5, 2.5, 3)
+    same(b.view.selected(), "0123456789abc")
+
+@test("Shift and a click extend the selection")
+select_extend()
+    val b = bench()
+
+    b.out("hello wor")
+    b.drag(1.1, 0.5, 3.1, 0.5)
+    b.c.chord.keys = SHIFT
+    b.click(6.9, 0.5)
+    same(b.view.selected(), "ello w")
+
+@test("a selection stays on its text as output scrolls it, through a scrollback that is full")
+select_scrolls()
+    val b = bench(rows = 3, back = 4)
+
+    b.out("1\r\n2\r\nkeep\r\n3")
+    b.drag(0.1, 1.5, 3.9, 1.5)
+    same(b.view.selected(), "keep")
+    b.out("\r\n4\r\n5\r\n6\r\n7")
+    same(b.view.selected(), "keep")
+    assert(!b.dump().contains(s"#${SELECTION}"), "scrolled off")
+    b.view.term.scroll_view(3)
+    b.paint()
+    assert(b.filled(0, 0, 4, SELECTION) && b.wrote(0, 0, "keep", DARK_INK), b.dump())
+    b.out("\r\n8\r\n9\r\n10\r\n11\r\n12")
+    same(b.view.selected(), "")
+
+@test("a selection does not outlive its screen, nor a new width")
+select_dies()
+    val b = bench()
+
+    b.out("hello")
+    b.drag(0.1, 0.5, 3.1, 0.5)
+    b.out("\x1b[?1049h")
+    same(b.view.selected(), "")
+    b.out("\x1b[?1049l")
+    b.drag(0.1, 0.5, 3.1, 0.5)
+    same(b.view.selected(), "hel")
+    b.w += 16
+    b.paint()
+    same(b.view.selected(), "")
+
+@test("a drag past the top scrolls back, taking what comes into view")
+select_autoscroll()
+    val b = bench(rows = 3)
+
+    b.out("1\r\n2\r\n3\r\n4\r\n5")
+    b.down(0.9, 1.5)
+    b.hover(0.1, -0.5)
+    b.hover(0.1, -0.6)
+    same(b.view.selected(), "1\n2\n3\n4")
+
+// ## Scrolling
+
+@test("the wheel moves through the scrollback by lines, small turns adding up")
+wheel_scrolls()
+    val b = bench(rows = 3)
+
+    b.out("1\r\n2\r\n3\r\n4\r\n5")
+    b.hover(1.5, 1.5)
+    b.c.spin(0.0, 10.0)
+    b.paint()
+    assert(b.view.term.view_offset == 0, "less than a line")
+    b.c.spin(0.0, 10.0)
+    b.paint()
+    assert(b.view.term.view_offset == 1 && b.wrote(0, 0, "2", DARK_INK), b.dump())
+    b.c.spin(0.0, -40.0)
+    b.paint()
+    assert(b.view.term.view_offset == 0, "and back")
+    same(b.took(), "")
+
+@test("the wheel is arrow keys on the alternate screen, and reports to a program that asked")
+wheel_elsewhere()
+    val b = bench()
+
+    b.hover(1.5, 1.5)
+    b.out("\x1b[?1049h")
+    b.c.spin(0.0, 32.0)
+    b.paint()
+    b.c.spin(0.0, -16.0)
+    b.paint()
+    same(b.took(), "^[[A^[[A^[[B")
+    b.out("\x1b[?1000;1006h")
+    b.c.spin(0.0, 16.0)
+    b.paint()
+    same(b.took(), "^[[<64;2;2M")
+
+@test("typing and pasting return to the newest line; output does not")
+typing_returns()
+    val b = focused(rows = 3)
+
+    b.out("1\r\n2\r\n3\r\n4\r\n5")
+    b.key(press(Key.PageUp, shift = true))
+    assert(b.view.term.view_offset == 2, "a page back")
+    same(b.took(), "")
+    b.out("\r\n6")
+    assert(b.view.term.view_offset == 3 && b.wrote(0, 0, "1", DARK_INK), b.dump())
+    b.key(typed("x"))
+    assert(b.view.term.view_offset == 0, "typed")
+    b.view.term.scroll_view(2)
+    b.view.paste("y")
+    assert(b.view.term.view_offset == 0, "pasted")
+
+@test("the scrollbar shows where the view is, and its thumb is dragged through all of it")
+scrollbar()
+    val b = bench(rows = 5)
+
+    assert(!b.dump().contains("6x"), "nothing to scroll")
+
+    for i in 0..<15
+        b.out(s"${i}\r\n")
+
+    // 11 rows of history and 5 of screen: a thumb of 5/16ths of 80 points, 25.
+    assert(b.drew(s"fill ${X + 82},${Y + 55} 6x25 #${0x2A2F3Au32} r3"), b.dump())
+
+    b.c.press(X + 85, Y + 60, PointerButton.Primary)
+    b.paint()
+    assert(b.view.term.view_offset == 0, "a press on the thumb does not move it")
+    b.c.point(X + 300, Y - 50, true)
+    b.paint()
+    assert(b.view.term.view_offset == 11 && b.drew(s"fill ${X + 82},${Y} 6x25 #${0x2A2F3Au32} r3"), b.dump())
+    b.c.let_go(X + 300, Y - 50, PointerButton.Primary)
+    b.paint()
+    same(b.view.selected(), "")
+
+    b.out("\x1b[?1049h")
+    assert(!b.dump().contains(" 6x25 "), "none on the alternate screen")
+
+// ## Links
+
+private const LINK: string = "\x1b]8;;https://real.example/a\x1b\\"
+private const CLOSE: string = "\x1b]8;;\x1b\\"
+
+@test("a link is underlined under the pointer, with a hand, and the owner told where it goes")
+link_hover()
+    val b = bench()
+
+    b.out("a " + LINK + "text" + CLOSE + " b")
+    b.hover(0.5, 0.5)
+    assert(b.c.shape() == Cursor.Text, "text")
+    assert(!b.lined(2, 0, 4, 15, DARK_INK), b.dump())
+    b.hover(3.5, 0.5)
+    assert(b.c.shape() == Cursor.Pointer && b.lined(2, 0, 4, 15, DARK_INK), b.dump())
+    b.hover(4.5, 0.5)
+    b.hover(7.5, 0.5)
+    same(b.heard(), "hover https://real.example/a;hover ;")
+
+@test("a click opens a link; a drag across it, a second click and a click beside it do not")
+link_click()
+    val b = bench()
+
+    b.out("a " + LINK + "text" + CLOSE + " b")
+    b.click(0.5, 0.5)
+    b.click(3.5, 0.5)
+    b.click(3.5, 0.5, 2)
+    same(b.heard(), "hover https://real.example/a;open https://real.example/a;")
+    same(b.view.selected(), "text")
+    b.drag(2.5, 0.5, 4.9, 0.5)
+    same(b.heard(), "hover ;hover https://real.example/a;")
+
+@test("a click over before a frame was painted opens the link too")
+link_quick_click()
+    val b = bench()
+    val (x, y) = b.at(3.5, 0.5)
+
+    b.out("a " + LINK + "text" + CLOSE)
+    b.c.press(x, y, PointerButton.Primary)
+    b.c.let_go(x, y, PointerButton.Primary)
+    b.paint()
+    same(b.heard(), "open https://real.example/a;hover https://real.example/a;")
+
+@test("where the program has the mouse a click is its own, and the shortcut key opens the link")
+link_with_mouse()
+    val b = bench()
+
+    b.out("\x1b[?1000;1006h" + LINK + "text" + CLOSE)
+    b.click(1.5, 0.5)
+    same(b.took(), "^[[<0;2;1M^[[<0;2;1m")
+    same(b.heard(), "hover https://real.example/a;")
+    b.c.chord.keys = COMMAND
+    b.click(1.5, 0.5)
+    same(b.took(), "")
+    same(b.heard(), "open https://real.example/a;")
+
+@test("an address wrapped over rows is one link, underlined on each and opened from any")
+link_wrapped()
+    val b = bench()
+
+    b.out("go http://a.example/path/x now")
+    b.hover(2.5, 1.5)
+    assert(b.lined(3, 0, 7, 15, DARK_INK) && b.lined(0, 1, 10, 15, DARK_INK) &&
+           b.lined(0, 2, 6, 15, DARK_INK), b.dump())
+    b.click(4.5, 2.5)
+    same(b.heard(), "hover http://a.example/path/x;open http://a.example/path/x;")
+
+@test("the pieces of one marked link are found by its id, and another to the same place is not one")
+link_pieces()
+    val b = bench()
+    val open = "\x1b]8;id=k;http://h/\x1b\\"
+
+    b.out(open + "ab" + CLOSE + "--" + open + "cd" + CLOSE + "\r\n\x1b]8;;http://h/\x1b\\ef" + CLOSE)
+    b.hover(0.5, 0.5)
+    assert(b.lined(0, 0, 2, 15, DARK_INK) && b.lined(4, 0, 2, 15, DARK_INK), b.dump())
+    assert(!b.lined(0, 1, 2, 15, DARK_INK), b.dump())
+
+@test("a link in the scrollback opens")
+link_scrolled()
+    val b = bench(rows = 3)
+
+    b.out(LINK + "text" + CLOSE + "\r\n2\r\n3\r\n4\r\n5")
+    b.view.term.scroll_view(2)
+    b.click(1.5, 0.5)
+    same(b.heard(), "hover https://real.example/a;open https://real.example/a;")
+
+@test("only a web or a mail address is a link until the owner allows another scheme")
+link_schemes()
+    val b = bench()
+
+    b.out("\x1b]8;;file:///etc/passwd\x1b\\aa" + CLOSE + "\x1b]8;;MAILTO:x@y\x1b\\bb" + CLOSE +
+          "\x1b]8;;no-scheme\x1b\\cc" + CLOSE + "\x1b]8;;http://a b\x1b\\dd" + CLOSE)
+    b.click(0.5, 0.5)
+    b.click(4.5, 0.5)
+    b.click(6.5, 0.5)
+    same(b.heard(), "")
+    b.click(2.5, 0.5)
+    same(b.heard(), "hover MAILTO:x@y;open MAILTO:x@y;")
+    b.view.allow_scheme("File")
+    b.click(0.5, 0.5)
+    same(b.heard(), "hover file:///etc/passwd;open file:///etc/passwd;")
+
+// ## What a frame costs
+
+@test("a row that has not changed is not laid out again, nor one that has only scrolled")
+rows_kept()
+    val b = bench(rows = 3)
+
+    b.out("a\r\nb\r\nc")
+
+    val first = b.view.laid[1].pieces
+
+    b.paint()
+    assert(&b.view.laid[1].pieces.elems[0] === &first.elems[0], "kept")
+    b.out("\r\nd")
+    assert(&b.view.laid[0].pieces.elems[0] === &first.elems[0], "kept, a row up")
+    b.out("\x1b[1;1HB")
+    assert(b.wrote(0, 0, "B", DARK_INK), b.dump())
+    assert(&b.view.laid[0].pieces.elems[0] !== &first.elems[0], "written to")

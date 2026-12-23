@@ -1,0 +1,81 @@
+module sh.sysl.ui_terminal.shell
+@requires(posix, libc)
+
+import sh.sysl.ui_terminal.{TerminalView, terminal_view}
+import sh.sysl.vterm.terminal
+import sh.sysl.vterm.pty.{Pty, spawn_shell}
+import sysl.buf.{Buf, buf}
+import sysl.fs.IoError
+import sysl.posix.tty.WindowSize
+import sysl.process.{Status, Var}
+import sysl.time.millis
+
+// A terminal view with a program running in it: the view, a pseudo-terminal, and the two joined.
+//
+//     val sh = open_shell(1, on_open = uri -> open_in_browser(uri)).expect("a shell")
+//
+//     app("Terminal", () -> sh.view, on_frame = dt -> sh.tick())
+//
+// `tick` once a frame is all the running there is to do. It never waits, so the window goes on
+// drawing whatever the program does.
+
+// The most reads of the program's output one frame makes. Each is a few hundred kilobytes, so a flood
+// is caught up with quickly and a frame is still soon over.
+private const READS: int = 4
+
+struct Shell
+    view: &TerminalView
+
+    private pty: &Pty
+
+    // What has gone wrong, first to last. The view's callbacks hold this and the pseudo-terminal, and
+    // not the shell, which holds the view.
+    private errors: Buf[IoError]
+
+    /** Shows what the program has written since the last call and sends what it has not yet had room
+     * for. False once the program has closed its terminal, or it can no longer be read.
+     */
+    tick(*self) -> bool
+        if self.errors.len() > 0 then return false
+
+        for _ in 0..<READS
+            self.pty.pump(&*self.view.term,millis(0)) match
+                Ok(n) -> if n == 0 then break
+                Err(e) ->
+                    self.errors.push(e)
+                    return false
+
+        !self.pty.ended()
+    end tick
+
+    /** How the program ended, or `None` while it runs. */
+    status(*self) -> Result[Option[Status], IoError] = self.pty.status()
+
+    /** What went wrong between the view and the program, if anything has. */
+    failure(self) -> Option[IoError] = if self.errors.len() > 0 then Some(self.errors[0]) else None
+
+    /** Hangs the terminal up, which ends a program that does not ask otherwise. */
+    close(*self) = self.pty.close()
+end Shell
+
+/** Starts `program` with `args` in `dir` ("" for this program's own) with `env` over this program's
+ * environment, and answers it with a view of its terminal. The callbacks are `terminal_view`'s.
+ */
+open_shell(id: int, program: string = "/bin/sh", args: []const string = [], dir: string = "",
+           env: []const Var = [], scrollback_rows: int = 10000,
+           on_open: &Fn(string) -> unit = uri -> (), on_hover: &Fn(string) -> unit = uri -> (),
+           on_copy: &Fn(string) -> unit = text -> (),
+           on_paste: &Fn() -> unit = () -> ()) -> Result[&Shell, IoError]
+    val pty = spawn_shell(program, args, dir, env, WindowSize(24, 80))?
+    val errors: Buf[IoError] = buf()
+    val view = terminal_view(terminal(24, 80, scrollback_rows), id,
+                             bytes -> if !pty.ended() then noted(errors, pty.write(bytes)),
+                             (rows, cols) -> if !pty.ended() then noted(errors, pty.resize(rows, cols)),
+                             on_open, on_hover, on_copy, on_paste)
+
+    Ok(Shell(view, pty, errors))
+end open_shell
+
+private noted(errors: Buf[IoError], r: Result[unit, IoError]) = r match
+    Ok(_) -> ()
+    Err(e) -> errors.push(e)

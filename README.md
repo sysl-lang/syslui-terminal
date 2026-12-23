@@ -1,0 +1,102 @@
+# syslui-terminal
+
+A terminal for a [syslUI](https://github.com/sysl-lang/syslui) window: a view that draws a
+[`vterm`](https://github.com/sysl-lang/vterm) `Terminal` and turns keys, clicks and the wheel into
+what the program in it expects. Links in the output are clickable.
+
+```hocon
+dependencies {
+  syslui-terminal { git = "github.com/sysl-lang/syslui-terminal", version = "0.1.0" }
+}
+```
+
+The module is `sh.sysl.ui_terminal`. A program naming this package gets syslUI and vterm with it. It
+needs sysl 0.23.0.
+
+## With a program running in it
+
+```scala
+import sh.sysl.ui_sdl.{app, run}
+import sh.sysl.ui_terminal.shell.open_shell
+
+val sh = open_shell(1, "/bin/zsh", on_open = uri -> show_in_browser(uri)).expect("a shell")
+
+run(app("Terminal", () -> sh.view, () -> 0x22262F, on_frame = dt -> sh.tick())).unwrap()
+```
+
+`sh.sysl.ui_terminal.shell` joins the view to a pseudo-terminal. Call `tick` once a frame; it never
+waits. `status`, `failure` and `close` are the rest of it. The terminal needs a monospaced face.
+
+## The view by itself
+
+The view owns no process, opens nothing and touches no clipboard. It says what happened, and the
+application does it.
+
+```scala
+import sh.sysl.ui_terminal.terminal_view
+import sh.sysl.vterm.terminal
+
+val view = terminal_view(terminal(24, 80), 1, bytes -> to_the_program(bytes),
+                         on_resize = (rows, cols) -> tell_the_program(rows, cols),
+                         on_open = uri -> show_in_browser(uri))
+
+view.feed(output)
+```
+
+| argument | |
+|---|---|
+| `term: &Terminal` | the terminal shown; `view.term` is where to read its title and its bells |
+| `id: int` | routes the keyboard; unique among the window's editable views |
+| `on_input([]const u8)` | every byte for the program: keys, pastes, mouse reports, answers. Called while a frame is painted, so it must not wait |
+| `on_resize(rows, cols)` | the size there is room for, on the first frame and whenever it changes |
+| `on_open(uri)` | a link was clicked |
+| `on_hover(uri)` | the link under the pointer, `""` when it leaves |
+| `on_copy(text)` | text for the clipboard |
+| `on_paste()` | asks for the clipboard to be handed to `paste` |
+
+| method | |
+|---|---|
+| `feed(bytes)` | shows what the program wrote, and sends back what it asked for |
+| `paste(text)` | a paste, bracketed when the program asked for that |
+| `selected()`, `deselect()` | the selection's text; none |
+| `to_bottom()` | shows the newest line |
+| `set_palettes(dark, light)` | the sixteen base colours for a dark theme and a light one |
+| `allow_scheme(name)` | makes links of another scheme clickable |
+
+## What it does
+
+- **Drawing.** 16, 256 and true colour, faint, inverse, hidden, underline (single and double, in a
+  colour of its own), strike and overline; wide and combining characters; the cursor as a block, an
+  underline or a bar, hollow without the keyboard. The default colours are the theme's `ink` and
+  `ground`.
+- **Links.** What a program marked with OSC 8, and `http://` and `https://` addresses in its output,
+  wrapped ones whole. The pointer underlines every piece. A click opens; where the program takes the
+  mouse, a click with the shortcut key (⌘ on a Mac, Ctrl elsewhere) does.
+- **Selection.** Drag, double-click for a word, triple-click for a line, Shift and a click to extend.
+  Rows the terminal wrapped copy as one line. A selection stays on its text as the text scrolls.
+- **Keys.** ⌘C and ⌘V, or Ctrl-Shift-C and Ctrl-Shift-V, copy and paste. Ctrl-C is the program's.
+  Shift-PageUp and Shift-PageDown go through the scrollback, and typing returns to the newest line.
+- **The mouse** goes to a program that asked for it; Shift takes it back. The wheel scrolls back
+  through the output, and is arrow keys on the alternate screen.
+
+**A link's text need not say where it goes.** `on_open` and `on_hover` are given the real address, and
+only `http`, `https` and `mailto` are links until `allow_scheme` says otherwise.
+
+## Not yet
+
+- **Bold and italic faces.** syslUI draws one weight of one face. Bold brightens the eight base
+  colours, as xterm does; italic is not shown.
+- **Blinking.** Blinking text and a blinking cursor are steady. A curly underline is a straight one.
+- **Ctrl and a letter on a Mac under `syslui-sdl` 's frame loop**, which does not yet deliver those
+  keys to a view.
+
+`docs/design.md` says how it is put together.
+
+## Tests
+
+`sysl test .` — headless: events are sent to the view, and what it drew and sent is read back. The
+shell's tests run a real `/bin/sh`.
+
+## Licence
+
+ISC — see `LICENSE`.

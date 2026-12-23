@@ -1,0 +1,88 @@
+module sh.sysl.ui_terminal
+
+import sh.sysl.ui.{mix}
+import sh.sysl.vterm.{Color, Pen, bold, dim, inverse}
+
+// From a colour a program asked for to one a canvas can draw.
+//
+// **The default foreground and background are not here**: they are the syslUI theme's `ink` and
+// `ground`, so a terminal is part of the window it is in and follows `restyle` like any other view.
+
+/** The sixteen base colours, `0xRRGGBB`, in SGR's order: black, red, green, yellow, blue, magenta,
+ * cyan, white, then the bright eight.
+ */
+struct Palette derives Eq
+    colors: [16]u32
+
+/** For a dark ground. Black is lighter than the ground, so text a program prints in it can be read. */
+dark_palette() -> Palette =
+    Palette([0x4A5060, 0xE06C75, 0x8CC570, 0xE0B860, 0x61AFEF, 0xC678DD, 0x4FB8C4, 0xC9CDD8,
+             0x7A8194, 0xF48A92, 0xACDD92, 0xF2D28A, 0x8CC8FF, 0xDDA0F0, 0x7FD8E2, 0xFFFFFF])
+
+/** For a light ground. White is darker than the ground, for the same reason. */
+light_palette() -> Palette =
+    Palette([0x24292F, 0xC0242E, 0x1A6B34, 0x7D5200, 0x0A55B5, 0x7F4BD0, 0x10707A, 0x69717C,
+             0x57606A, 0xE0404A, 0x2A8A48, 0x9A6A00, 0x2878E0, 0x9E6CF0, 0x2A8F9C, 0x8A929C])
+
+/** Whether a ground is dark, which is what picks between a view's two palettes. */
+private[ui_terminal] is_dark(ground: u32) -> bool
+    val r = (ground >> 16) & 0xFF
+    val g = (ground >> 8) & 0xFF
+    val b = ground & 0xFF
+
+    r * 299 + g * 587 + b * 114 < 128000
+end is_dark
+
+// Everything outside the cells that decides what they look like. Two frames with equal looks draw
+// equal cells alike, which is what lets a row laid out once be drawn again.
+private[ui_terminal] struct Look derives Eq
+    ink: u32
+    ground: u32
+    palette: Palette
+
+    // DECSCNM: the whole screen's two default colours exchanged.
+    reverse: bool
+
+    // What is behind the cells, and what the cursor is drawn in.
+    base -> u32 = if self.reverse then self.ink else self.ground
+    front -> u32 = if self.reverse then self.ground else self.ink
+end Look
+
+// One of xterm's 256: the sixteen, a 6x6x6 cube, and 24 greys.
+private indexed(n: int, p: Palette) -> u32
+    if n < 16 then return p.colors[usize(n)]
+
+    if n >= 232
+        val v = u32(8 + (n - 232) * 10)
+
+        return (v << 16) | (v << 8) | v
+
+    val k = n - 16
+
+    (cube(k / 36) << 16) | (cube(k / 6 % 6) << 8) | cube(k % 6)
+end indexed
+
+private cube(step: int) -> u32 = if step == 0 then 0 else u32(55 + step * 40)
+
+private resolved(c: Color, other: u32, p: Palette, bright: bool) -> u32 = c match
+    Default -> other
+    Indexed(i) -> indexed(if bright && i < 8 then int(i) + 8 else int(i), p)
+    Rgb(r, g, b) -> (u32(r) << 16) | (u32(g) << 8) | u32(b)
+
+// The colours a pen's cells are drawn in, foreground then background.
+//
+// **Bold takes the bright half of the base eight**, as xterm does. syslUI draws one weight of one
+// face, so for now it is all that shows it. **Faint is mixed with what is behind it**, last, so that
+// it is fainter whichever way round the two are.
+private[ui_terminal] pen_colors(p: Pen, look: Look) -> (u32, u32)
+    val f = resolved(p.fg, look.ink, look.palette, p.flags & bold != 0)
+    val b = resolved(p.bg, look.ground, look.palette, false)
+    val swapped = (p.flags & inverse != 0) != look.reverse
+    val fg = if swapped then b else f
+    val bg = if swapped then f else b
+
+    (if p.flags & dim != 0 then mix(fg, bg, 50) else fg, bg)
+end pen_colors
+
+// The colour a pen underlines in: its own, or the text's.
+private[ui_terminal] line_color(p: Pen, fg: u32, look: Look) -> u32 = resolved(p.ul, fg, look.palette, false)

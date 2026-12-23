@@ -1,0 +1,79 @@
+module sh.sysl.ui_terminal.shell
+@requires(posix, libc)
+
+import sh.sysl.ui.{Key, Recorder, Rect, press, recorder, render, typed}
+import sh.sysl.ui_terminal.TerminalView
+import sysl.time.{millis, monotonic, seconds, sleep}
+
+// A real `/bin/sh` behind the view, driven as a frame loop drives it.
+
+// Frames until the screen holds `want`, or ten seconds have gone.
+private until(s: &Shell, c: *Recorder, want: string, w: int = 330) -> bool
+    val deadline = monotonic() + seconds(10)
+
+    while monotonic() < deadline
+        s.tick()
+        render(s.view, c, Rect(0, 0, w, 80))
+
+        for i in 0..<s.view.term.rows
+            if s.view.term.text(i).contains(want) then return true
+
+        sleep(millis(5))
+
+    false
+end until
+
+@test("keys reach the program, what it writes is shown, and it is told the view's size")
+round_trip()
+    val s = open_shell(3, "/bin/sh").unwrap()
+    var c = recorder()
+
+    render(s.view, &c, Rect(0, 0, 330, 80))
+    c.take_focus(3)
+    c.key(typed("stty size; echo a$((40+2))b"))
+    c.key(press(Key.Enter))
+    assert(until(s, &c, "a42b"), "answered")
+    assert(until(s, &c, "5 40"), "5 rows of 40 columns")
+
+    c.key(typed("exit 3"))
+    c.key(press(Key.Enter))
+    render(s.view, &c, Rect(0, 0, 330, 80))
+
+    val deadline = monotonic() + seconds(10)
+
+    while s.tick() && monotonic() < deadline
+        sleep(millis(5))
+
+    assert(!s.tick(), "over")
+
+    // Typing at a program that has gone is not an error.
+    c.key(typed("x"))
+    render(s.view, &c, Rect(0, 0, 330, 80))
+    assert(s.failure().is_none(), "nothing failed")
+end round_trip
+
+@test("a tick answers at once from a program that is saying nothing, and from one that never stops")
+never_waits()
+    val quiet = open_shell(3, "/bin/sleep", ["30"]).unwrap()
+    val on_frame: &Fn(real) -> unit = dt -> quiet.tick()
+    val began = monotonic()
+
+    for _ in 0..<20
+        on_frame(0.016)
+        assert(quiet.tick(), "running")
+
+    assert(monotonic() - began < seconds(1), "did not wait")
+
+    val flood = open_shell(3, "/usr/bin/yes").unwrap()
+    var c = recorder()
+
+    assert(until(flood, &c, "y"), "shown")
+
+    val then_ = monotonic()
+
+    flood.tick()
+    assert(monotonic() - then_ < seconds(5), "came back")
+end never_waits
+
+@test("a program that does not exist is an error")
+no_program() = assert(open_shell(3, "/no/such/program").is_err(), "refused")

@@ -1,0 +1,168 @@
+module sh.sysl.ui_terminal
+
+import sh.sysl.ui.{Canvas}
+import sh.sysl.vterm.{Cell, Row, Terminal, curly_underline, double_underline, hidden, overline, strike,
+                      underline}
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8_unchecked
+
+// A row of cells as the few things drawn for it.
+//
+// **A row is drawn in runs, not cells**: one fill for each stretch of one background and one `text`
+// for each stretch of one colour, blanks inside it included. A row laid out is kept, and laid out
+// again only when its cells or the look have changed, so a screen that is not moving costs a
+// comparison a frame.
+
+// `text` drawn from column `col` over `width` columns.
+private[ui_terminal] struct Piece
+    col: int
+    width: int
+    text: string
+    color: u32
+
+private[ui_terminal] enum Mark
+    Ground
+    Under
+    Double
+    Strike
+    Over
+
+// A stretch of one colour: a background, or a line on the text.
+private[ui_terminal] struct Bar
+    col: int
+    width: int
+    color: u32
+    mark: Mark
+
+private[ui_terminal] struct Laid
+    // The row's own storage, which says that a row found lower down is this one scrolled, and the
+    // cells as they were, which say whether it has been written to since.
+    row: Buf[Cell]
+    was: Buf[Cell]
+    marks: usize
+    bars: Buf[Bar]
+    pieces: Buf[Piece]
+
+// Whether two rows are one row: the same storage, not equal cells. **A row keeps its storage as it
+// scrolls** off the screen and through the scrollback, which makes it the one name a line has.
+private[ui_terminal] same_row(a: Buf[Cell], b: Buf[Cell]) -> bool =
+    a.len() > 0 && b.len() > 0 && &a.elems[0] === &b.elems[0]
+
+// How many combining marks a row carries. A mark is added to a cell without the cell changing.
+private marks_on(t: &Terminal, cells: Buf[Cell]) -> usize
+    var n = 0usize
+
+    for c in cells
+        if c.extra > 0 then n += t.marks[usize(c.extra - 1)].len()
+
+    n
+end marks_on
+
+// Whether `l` still says what `cells` look like.
+private[ui_terminal] stands(l: Laid, t: &Terminal, cells: Buf[Cell]) -> bool
+    if !same_row(l.row, cells) || l.was.len() != cells.len() then return false
+
+    for i in 0..<cells.len()
+        if l.was[i] != cells[i] then return false
+
+    l.marks == marks_on(t, cells)
+end stands
+
+// Whether a character takes exactly one cell in the face being drawn with, so that it can share a
+// run. **A character the face lacks comes from another one, whose advance is its own**; drawn by
+// itself it cannot push what follows it off the grid.
+private regular(c: *Canvas, cp: u32, s: string) -> bool =
+    if cp < 0x7F then true else c.text_size(s).w == c.text_size("M").w
+
+private[ui_terminal] lay(c: *Canvas, t: &Terminal, r: Row, look: Look) -> Laid
+    val bars: Buf[Bar] = buf()
+    val pieces: Buf[Piece] = buf()
+    val was: Buf[Cell] = buf()
+    val n = int(r.cells.len())
+
+    // The run being gathered: its text, and how much of that and how many columns end in a character
+    // rather than a blank.
+    var text: Buf[string] = buf()
+    var solid = 0usize
+    var from = 0
+    var to = 0
+    var color = 0u32
+
+    for x in 0..<n
+        val cell = r.cells[usize(x)]
+
+        was.push(cell)
+
+        // A wide character's second half belongs to its first.
+        if cell.width == 0 then continue
+
+        val w = if cell.width == 2 then 2 else 1
+        val (fg, bg) = pen_colors(cell.pen, look)
+        val f = cell.pen.flags
+
+        if bg != look.base then extend(bars, x, w, bg, Mark.Ground)
+
+        val under = line_color(cell.pen, fg, look)
+
+        if f & hidden == 0
+            if f & double_underline != 0 then extend(bars, x, w, under, Mark.Double)
+            elif f & (underline | curly_underline) != 0 then extend(bars, x, w, under, Mark.Under)
+
+            if f & strike != 0 then extend(bars, x, w, fg, Mark.Strike)
+            if f & overline != 0 then extend(bars, x, w, fg, Mark.Over)
+
+        if cell.cp == 0 || cell.cp == 0x20 && cell.extra == 0 || f & hidden != 0
+            if text.len() > 0 then text.push(if w == 2 then "  " else " ")
+            continue
+
+        val s = t.cell_text(cell)
+        val alone = w == 2 || cell.extra > 0 || !regular(c, cell.cp, s)
+
+        if text.len() > 0 && (alone || fg != color)
+            pieces.push(Piece(from, to - from, joined(text, solid), color))
+            text = buf()
+
+        if alone
+            pieces.push(Piece(x, w, s, fg))
+            continue
+
+        if text.len() == 0
+            from = x
+            color = fg
+
+        text.push(s)
+        solid = text.len()
+        to = x + 1
+
+    if text.len() > 0 then pieces.push(Piece(from, to - from, joined(text, solid), color))
+
+    Laid(r.cells, was, marks_on(t, r.cells), bars, pieces)
+end lay
+
+// The bar of this kind and colour that ends at `x` grown by `w`, or a new one.
+private extend(bars: Buf[Bar], x: int, w: int, color: u32, mark: Mark)
+    var i = bars.len()
+
+    while i > 0
+        i -= 1
+
+        val b = bars[i]
+
+        if b.mark == mark
+            if b.color == color && b.col + b.width == x
+                bars[i] = Bar(b.col, b.width + w, color, mark)
+                return
+
+            break
+
+    bars.push(Bar(x, w, color, mark))
+end extend
+
+private joined(parts: Buf[string], n: usize) -> string
+    val out: Buf[u8] = buf()
+
+    for i in 0..<n
+        out.extend(parts[i].bytes)
+
+    from_utf8_unchecked(out.view())
+end joined

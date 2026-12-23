@@ -1,0 +1,178 @@
+module sh.sysl.ui_terminal
+
+import sh.sysl.vterm.{Cell, Terminal}
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8_unchecked
+
+// Where a selection is, in lines that move.
+//
+// **A line has no lasting number.** Output pushes the screen into the scrollback, and once the
+// scrollback is full every line's number falls by one for each new line. So an end of a selection
+// holds the row itself, whose storage goes with it wherever it scrolls, and a number that is only
+// where to start looking.
+
+// A boundary between cells: before column `col` of line `line`, as `Terminal.line` counts them.
+private[ui_terminal] struct Spot derives Eq
+    line: int
+    col: int
+
+    before(self, o: Spot) -> bool = self.line < o.line || self.line == o.line && self.col < o.col
+end Spot
+
+// A `Spot` that follows its row.
+private[ui_terminal] struct Pin
+    row: Buf[Cell]
+    at: Spot
+
+private[ui_terminal] enum Unit
+    Letter
+    Word
+    Line
+
+private[ui_terminal] pin(t: &Terminal, s: Spot) -> Pin = Pin(t.line(s.line).cells, s)
+
+// The first line a view of `t` can show. The alternate screen has no history, and the primary's is
+// not its own.
+private[ui_terminal] oldest(t: &Terminal) -> int = if t.on_alt then t.scrollback_len() else 0
+
+// Where a pin's row is now, or `None` if it is no longer kept. Rows mostly move up, so what is above
+// the last place is looked at first.
+private[ui_terminal] found(t: &Terminal, p: Pin) -> Option[Spot]
+    val n = t.line_count()
+    val low = oldest(t)
+    var i = if p.at.line < n then p.at.line else n - 1
+
+    while i >= low
+        if same_row(t.line(i).cells, p.row) then return Some(Spot(i, p.at.col))
+        i -= 1
+
+    for k in p.at.line + 1..<n
+        if k >= low && same_row(t.line(k).cells, p.row) then return Some(Spot(k, p.at.col))
+
+    None
+end found
+
+// Whether line `a` runs on from the one above it.
+private continues(t: &Terminal, a: int) -> bool = a > oldest(t) && t.line(a - 1).wrapped
+
+// What a double-click takes for one word. **A path, an address with a port left off and a flag are
+// each one**, because those are what is double-clicked in a terminal.
+private wordy(cp: u32) -> bool
+    if cp > 0x7F then return true
+
+    val c = if cp >= 0x61 && cp <= 0x7A then cp - 0x20 else cp
+
+    if c >= 0x41 && c <= 0x5A || c >= 0x30 && c <= 0x39 then return true
+
+    for b in "_-./~+%@#&=?".bytes
+        if u32(b) == cp then return true
+
+    false
+end wordy
+
+private blank(cp: u32) -> bool = cp == 0 || cp == 0x20
+
+// The kind of thing at a cell: 0 blank, 1 part of a word, 2 punctuation standing alone.
+private kind(t: &Terminal, s: Spot) -> int
+    val row = t.line(s.line)
+    val c = row.cells[usize(s.col)]
+    val cp = if c.width == 0 && s.col > 0 then row.cells[usize(s.col - 1)].cp else c.cp
+
+    if blank(cp) then 0 elif wordy(cp) then 1 else 2
+end kind
+
+// The cell before `s`, on the line above where the text wrapped, or `None` at the start of a line.
+private previous(t: &Terminal, s: Spot) -> Option[Spot]
+    if s.col > 0 then return Some(Spot(s.line, s.col - 1))
+    if continues(t, s.line) then return Some(Spot(s.line - 1, t.cols - 1))
+
+    None
+end previous
+
+private following(t: &Terminal, s: Spot) -> Option[Spot]
+    if s.col + 1 < t.cols then return Some(Spot(s.line, s.col + 1))
+    if s.line + 1 < t.line_count() && t.line(s.line).wrapped then return Some(Spot(s.line + 1, 0))
+
+    None
+end following
+
+// The word around a cell, through as many rows as it was wrapped over.
+private[ui_terminal] word_at(t: &Terminal, s: Spot) -> (Spot, Spot)
+    val k = kind(t, s)
+    var a = s
+    var b = s
+
+    if k != 2
+        loop
+            previous(t, a) match
+                Some(p) -> if kind(t, p) == k then a = p else break
+                None -> break
+
+        loop
+            following(t, b) match
+                Some(q) -> if kind(t, q) == k then b = q else break
+                None -> break
+    else
+        val c = t.line(s.line).cells[usize(s.col)]
+
+        if c.width == 0 && s.col > 0 then a = Spot(s.line, s.col - 1)
+        if c.width == 2 then b = Spot(s.line, s.col + 1)
+
+    (a, Spot(b.line, b.col + 1))
+end word_at
+
+// The whole line a row is part of, however many rows it was wrapped over.
+private[ui_terminal] line_at(t: &Terminal, a: int) -> (Spot, Spot)
+    var first = a
+    var last = a
+
+    while continues(t, first)
+        first -= 1
+
+    while last + 1 < t.line_count() && t.line(last).wrapped
+        last += 1
+
+    (Spot(first, 0), Spot(last, t.cols))
+end line_at
+
+// A boundary moved off the middle of a wide character, to its near side: `left` when the pointer is
+// in the character's first half.
+private[ui_terminal] snapped(t: &Terminal, s: Spot, left: bool) -> Spot
+    if s.col <= 0 || s.col >= t.cols then return s
+    if t.line(s.line).cells[usize(s.col)].width != 0 then return s
+
+    Spot(s.line, if left then s.col - 1 else s.col + 1)
+end snapped
+
+// The text between two spots.
+//
+// **Rows the terminal wrapped are one line**, joined with nothing between them, and a row that ended
+// itself ends in a newline with the blanks after its text dropped: a program that clears to the end
+// of a line did not write them.
+private[ui_terminal] text_between(t: &Terminal, a: Spot, b: Spot) -> string
+    val out: Buf[u8] = buf()
+
+    for line in a.line..b.line
+        val r = t.line(line)
+        val lo = if line == a.line then a.col else 0
+        val hi = if line == b.line then b.col else t.cols
+        val begun = out.len()
+        var solid = begun
+
+        for x in lo..<hi
+            val c = r.cells[usize(x)]
+
+            if c.width == 0 then continue
+
+            if c.cp == 0 then out.push(0x20)
+            else out.extend(t.cell_text(c).bytes)
+
+            // On a wrapped row a blank that was written is text, and one that was not is the column a
+            // wide character did not fit in.
+            if c.cp != 0 && (c.cp != 0x20 || r.wrapped) then solid = out.len()
+
+        if hi >= t.cols then out.truncate(solid)
+        if line < b.line && !r.wrapped then out.push(0x0A)
+
+    from_utf8_unchecked(out.view())
+end text_between

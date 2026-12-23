@@ -1,0 +1,31 @@
+// A terminal in a syslUI window: a view that draws a `vterm` Terminal and turns keys, clicks and the
+// wheel into what its program expects.
+//
+//     dependencies {
+//       syslui-terminal { git = "github.com/sysl-lang/syslui-terminal", version = "0.1.0" }
+//     }
+//
+// The module a program imports is `sh.sysl.ui_terminal`, and `sh.sysl.ui_terminal.shell` for a view
+// with a program already running in it.
+//
+// **It is a separate package rather than part of syslUI** so that a program with no terminal in it
+// does not depend on a terminal emulator.
+package {
+  name    = "syslui-terminal"
+  version = "0.1.0"
+
+  // `vterm`'s floor: the first release whose library opens a pseudo-terminal.
+  sysl = "0.23.0"
+}
+
+dependencies {
+  syslui { git = "github.com/sysl-lang/syslui", version = "0.2.11" }
+  vterm  { git = "github.com/sysl-lang/vterm",  version = "0.1.0" }
+}
+
+// **`posix` arrives with syslUI**, whose PlutoVG backend can read a font file. The view itself opens
+// nothing; `sh.sysl.ui_terminal.shell` says for itself that it starts a process.
+requires {
+  heap  = true
+  posix = true
+}

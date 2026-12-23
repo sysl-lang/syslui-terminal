@@ -1,0 +1,836 @@
+module sh.sysl.ui_terminal
+
+import sh.sysl.ui.{Canvas, Cursor, Key, Modifiers, PointerButton, Rect, Size, View}
+import sh.sysl.vterm
+import sh.sysl.vterm.{LinkSpan, Terminal, mod_alt, mod_ctrl, mod_shift}
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8_unchecked
+
+// The view: a `Terminal` drawn in a grid of cells, and what is done to it sent to its program.
+//
+// **It owns no process and opens nothing.** Every byte for the program goes to `on_input`, and a link
+// goes to `on_open`; what those do is the application's. So the view runs anywhere syslUI does, and a
+// test drives it with neither a shell nor a window.
+//
+// **The size of the view is the size of the terminal.** A frame that finds room for a different
+// number of rows or columns resizes the `Terminal` and says so to `on_resize`, whose business is the
+// pseudo-terminal's own size.
+
+// The strip down the right side that the scrollbar is drawn in. **It is always kept**, so that the
+// first line to scroll off does not take a column away and reflow everything.
+private const BAR: int = 10
+
+// The smallest the scrollbar's thumb gets, which is still something to take hold of.
+private const THUMB: int = 24
+
+// How far a press may wander and still be a click.
+private const SLOP: int = 3
+
+// Which grabbable things of the view's these are.
+private const TEXT_SLOT: int = 21
+private const BAR_SLOT: int = 22
+
+// How long a run the column's width is measured from. **One character would not do**: a canvas answers
+// whole points, and a face whose advance is 8.4 would have its eightieth column 32 points out. Over
+// this many the four hundredth is right to half a point.
+private const RULE_LEN: int = 1024
+
+struct TerminalView
+    /** The terminal shown. The application may read it, for its title or its bells, and feed it. */
+    term: &Terminal
+
+    /** The keyboard is routed by this, as a field's is. */
+    id: int
+
+    private on_input: &Fn([]const u8) -> unit
+    private on_resize: &Fn(int, int) -> unit
+    private on_open: &Fn(string) -> unit
+    private on_hover: &Fn(string) -> unit
+    private on_copy: &Fn(string) -> unit
+    private on_paste: &Fn() -> unit
+
+    private dark: Palette
+    private light: Palette
+    private schemes: Buf[string]
+
+    // The size `on_resize` was last told, and whether the program was last told it has the focus.
+    private told_rows: int
+    private told_cols: int
+    private focused: bool
+
+    // The geometry of the last frame, which is what a point is read back through.
+    private rule: string
+    private grid: Rect
+    private advance: real
+    private pitch: int
+
+    // The rows on screen as they were last laid out, under this look and this advance.
+    private look: Look
+    private[ui_terminal] laid: Buf[Laid]
+
+    // The selection's two ends, and those of what the press that began it took.
+    private has: bool
+    private from: Pin
+    private to: Pin
+    private base_from: Pin
+    private base_to: Pin
+    private unit: Unit
+
+    // The press the view is keeping for itself: where it landed, whether it has become a drag, and
+    // the link that letting go of it would open.
+    private pressing: bool
+    private dragged: bool
+    private down_x: int
+    private down_y: int
+    private pressed_link: string
+
+    // The buttons whose press went to the program, and the last cell it was told of.
+    private sent: [3]bool
+    private last_col: int
+    private last_row: int
+
+    // The scrollbar held, and how far down its thumb.
+    private sliding: bool
+    private grip: int
+
+    // A wheel turn smaller than a line, kept until it adds up to one.
+    private wheeled: int
+
+    // The pieces of the link under the pointer, and the address `on_hover` was last told.
+    private hover: Buf[LinkSpan]
+    private hovering: string
+
+    /** Shows `bytes`, which the program wrote, and sends back whatever they asked for. */
+    feed(*self, bytes: []const u8)
+        self.term.feed(bytes)
+        self.send(self.term.take_replies())
+
+    /** Sends `text` to the program as a paste, bracketed if it asked for that. What to do with the
+     * clipboard when `on_paste` asks for it.
+     */
+    paste(*self, text: string)
+        if text.len == 0 then return
+
+        self.to_bottom()
+        self.send(self.term.encode_paste(text))
+    end paste
+
+    /** The selected text, or "". */
+    selected(*self) -> string
+        self.selection() match
+            Some((a, b)) -> text_between(self.term, a, b)
+            None -> ""
+
+    /** Selects nothing. */
+    deselect(*self) = self.has = false
+
+    /** Shows the newest line. */
+    to_bottom(*self) = self.term.scroll_view(-self.term.view_offset)
+
+    /** Draws the sixteen base colours from `dark` on a dark theme and from `light` on a light one. */
+    set_palettes(*self, dark: Palette, light: Palette)
+        self.dark = dark
+        self.light = light
+
+    /** Makes links of another scheme clickable: `ssh`, say, or `file`. Without this only `http`,
+     * `https` and `mailto` are. **The text of a link says nothing about where it goes**, and the
+     * program that wrote it may be showing somebody else's file, so what `on_open` does with one of
+     * these is worth care.
+     */
+    allow_scheme(*self, name: string) = self.schemes.push(name.to_lower())
+
+    // ## Sending
+
+    private send(*self, b: Buf[u8])
+        if b.len() > 0 then (self.on_input)(b.view())
+
+    private typed(*self, b: Buf[u8])
+        self.to_bottom()
+        self.send(b)
+
+    private press(*self, p: sh.sysl.ui.Press)
+        val mods = bits(p.shift, p.alt, p.ctrl)
+
+        p.key match
+            Key.Typed(t) -> self.text(t, p.shift, p.ctrl, p.cmd, mods)
+            Key.PageUp if p.shift && !self.term.on_alt -> self.term.scroll_view(self.page())
+            Key.PageDown if p.shift && !self.term.on_alt -> self.term.scroll_view(-self.page())
+            _ -> if !p.cmd then self.typed(self.term.encode_key(special(p.key), mods))
+    end press
+
+    private page(self) -> int = if self.term.rows > 1 then self.term.rows - 1 else 1
+
+    // **The copy key is Command's, or Ctrl and Shift together where there is no Command**; Ctrl-C by
+    // itself is the program's everywhere, which is what it has always meant to one.
+    private text(*self, t: string, shift: bool, ctrl: bool, cmd: bool, mods: int)
+        if cmd || ctrl && shift
+            val k = t.to_lower()
+
+            if k == "c"
+                val s = self.selected()
+
+                if s.len > 0 then (self.on_copy)(s)
+                return
+
+            if k == "v"
+                (self.on_paste)()
+                return
+
+            // Any other shortcut is the application's.
+            if cmd then return
+
+        val out: Buf[u8] = buf()
+
+        for ch in t.chars
+            out.extend(self.term.encode_char(u32(ch), mods & ~mod_shift).view())
+
+        self.typed(out)
+    end text
+
+    private tell_focus(*self, now: bool)
+        if now != self.focused
+            self.focused = now
+            self.send(self.term.encode_focus(now))
+
+    // ## Geometry
+
+    private x_of(self, col: int) -> int = self.grid.x + int(real(col) * self.advance + 0.5)
+
+    private col_at(self, x: int) -> int
+        val c = if x < self.grid.x then 0 else int(real(x - self.grid.x) / self.advance)
+
+        if c >= self.term.cols then self.term.cols - 1 else c
+    end col_at
+
+    private row_at(self, y: int) -> int
+        val r = if y < self.grid.y then 0 else (y - self.grid.y) / self.pitch
+
+        if r >= self.term.rows then self.term.rows - 1 else r
+    end row_at
+
+    // Whether a point is over a cell, rather than the slack below and beside the last ones.
+    private on_cell(self, x: int, y: int) -> bool =
+        x >= self.grid.x && y >= self.grid.y && x < self.x_of(self.term.cols) &&
+            y < self.grid.y + self.term.rows * self.pitch
+
+    // The terminal brought to the size there is room for, and the owner told.
+    private fit(*self, c: *Canvas, r: Rect)
+        val cols = int(real(r.w - BAR) / self.advance)
+        val rows = r.h / self.pitch
+
+        // **A view with no room is one being hidden, not a terminal one column wide**: reflowing the
+        // whole scrollback to that would lose nothing and take a long time to undo.
+        if cols < 2 || rows < 1 then return
+
+        if cols != self.term.cols || rows != self.term.rows
+            // Reflowing makes new rows, so nothing a selection was pinned to is left.
+            self.has = false
+            self.pressing = false
+            self.term.resize(rows, cols)
+
+        if rows != self.told_rows || cols != self.told_cols
+            self.told_rows = rows
+            self.told_cols = cols
+            (self.on_resize)(rows, cols)
+    end fit
+
+    // ## Links
+
+    // The link at a point, if it is one that may be opened.
+    private link_under(self, x: int, y: int) -> Option[LinkSpan]
+        if !self.on_cell(x, y) then return None
+
+        self.term.link_at(self.row_at(y), self.col_at(x)) match
+            Some(s) -> if self.opens(s.uri) then Some(s) else None
+            None -> None
+    end link_under
+
+    // Whether a link's address is one the view will pass on: a scheme that is allowed, and nothing in
+    // it but the characters an address is written in.
+    private opens(self, uri: string) -> bool
+        for b in uri.bytes
+            if b <= 0x20 || b >= 0x7F then return false
+
+        uri.index_of(":") match
+            Some(i) ->
+                val scheme = uri[0..<i].to_lower()
+
+                for s in self.schemes
+                    if s == scheme then return true
+
+                false
+            None -> false
+    end opens
+
+    // Every piece on screen of the link `s` is a piece of.
+    private pieces(self, s: LinkSpan) -> Buf[LinkSpan]
+        val out: Buf[LinkSpan] = buf()
+        val t = self.term
+
+        // An address found in the text runs on through wrapped rows, so its other pieces are next to
+        // this one. **Asking every row would search each one's whole line again.**
+        if s.id >> 63 != 0
+            var a = s.row
+
+            while a > 0 && t.visible_row(a - 1).wrapped && touches(t, a - 1, s.id)
+                a -= 1
+
+            while a < t.rows
+                var any = false
+
+                for l in t.links_on_row(a)
+                    if l.id == s.id
+                        out.push(l)
+                        any = true
+
+                if !any || !t.visible_row(a).wrapped then break
+
+                a += 1
+
+            return out
+
+        // One the program marked may be in pieces anywhere, and the cells say which are its.
+        for i in 0..<t.rows
+            val cells = t.visible_row(i).cells
+
+            for x in 0..<int(cells.len())
+                val l = cells[usize(x)].pen.link
+
+                if l != 0 && same_link(t, u64(l), s.id)
+                    val n = out.len()
+
+                    if n > 0 && out[n - 1].row == i && out[n - 1].end == x
+                        out[n - 1] = LinkSpan(i, out[n - 1].start, x + 1, s.uri, s.id)
+                    else
+                        out.push(LinkSpan(i, x, x + 1, s.uri, s.id))
+
+        out
+    end pieces
+
+    private hovered_on(*self, link: Option[LinkSpan])
+        val uri = link match
+            Some(s) ->
+                self.hover = self.pieces(s)
+                s.uri
+            None ->
+                self.hover = buf()
+                ""
+
+        if uri != self.hovering
+            self.hovering = uri
+            (self.on_hover)(uri)
+    end hovered_on
+
+    // ## The selection
+
+    // The selection's ends where they are now, or `None` when there is none. A row that has gone --
+    // out of the scrollback, or with the screen it was on -- takes the selection with it.
+    private selection(*self) -> Option[(Spot, Spot)]
+        if !self.has then return None
+
+        found(self.term, self.from) match
+            Some(a) -> found(self.term, self.to) match
+                Some(b) ->
+                    self.from = Pin(self.from.row, a)
+                    self.to = Pin(self.to.row, b)
+
+                    return Some((a, b))
+                None -> ()
+            None -> ()
+
+        self.has = false
+        None
+    end selection
+
+    // What a point takes, in the unit the selection is being made in: for letters the nearest
+    // boundary between two cells, and otherwise the whole of what is under it.
+    private span_at(self, x: int, y: int) -> (Spot, Spot)
+        val t = self.term
+        val line = t.view_line(self.row_at(y))
+        val col = self.col_at(x)
+
+        if self.unit == Unit.Word then return word_at(t, Spot(line, col))
+        if self.unit == Unit.Line then return line_at(t, line)
+
+        val into = x - self.x_of(col)
+        val wide = t.line(line).cells[usize(col)].width == 0
+        val edge = if real(into) * 2.0 >= self.advance then col + 1 else col
+        val s = snapped(t, Spot(line, if edge < 0 then 0 else edge), !wide)
+
+        (s, s)
+    end span_at
+
+    private select_from(*self, x: int, y: int)
+        val (a, b) = self.span_at(x, y)
+
+        self.base_from = pin(self.term, a)
+        self.base_to = pin(self.term, b)
+        self.from = self.base_from
+        self.to = self.base_to
+        self.has = a != b
+    end select_from
+
+    // The selection from what the press took to what is at a point.
+    private select_to(*self, x: int, y: int)
+        val t = self.term
+        val (a, b) = self.span_at(x, y)
+
+        (found(t, self.base_from), found(t, self.base_to)) match
+            (Some(p), Some(q)) ->
+                val lo = if a.before(p) then a else p
+                val hi = if q.before(b) then b else q
+
+                self.from = pin(t, lo)
+                self.to = pin(t, hi)
+                self.has = lo != hi
+            _ -> self.has = false
+    end select_to
+
+    // ## The pointer
+
+    private report(*self, kind: vterm.MouseKind, b: vterm.Button, x: int, y: int, mods: Modifiers)
+        self.last_col = self.col_at(x)
+        self.last_row = self.row_at(y)
+        self.send(self.term.encode_mouse(kind, b, self.last_col, self.last_row,
+                                         bits(mods.shift, mods.alt, mods.ctrl)))
+    end report
+
+    private moved_cell(self, x: int, y: int) -> bool =
+        self.col_at(x) != self.last_col || self.row_at(y) != self.last_row
+
+    // **Where the program asked for the mouse it gets it**, from press to release, and Shift held at
+    // the press keeps it for the view. A press on a link with the shortcut key held is the view's too.
+    private pointer(*self, c: *Canvas)
+        val g = self.grid
+        val (px, py) = c.pointer()
+        val mods = c.modifiers()
+        val tracked = self.term.modes.mouse != vterm.NoTracking
+        val over = c.hovered(g)
+
+        for k in 0..<3
+            val b = pointer_button(k)
+
+            if c.tapped_by(g, b)
+                val (x, y) = c.tap_point_by(b)
+                val link = if k == 0 then self.link_under(x, y) else None
+
+                if tracked && !mods.shift && !(mods.command && link.is_some())
+                    if self.sent[usize(k)]
+                        self.report(vterm.MouseKind.Release, program_button(k), x, y, mods)
+
+                    self.report(vterm.MouseKind.Press, program_button(k), x, y, mods)
+                    self.sent[usize(k)] = true
+                elif k == 0
+                    self.begin(c, x, y, link, tracked)
+
+            if self.sent[usize(k)]
+                val held = c.held(b)
+
+                // Taken so that nothing around the view pans with a drag that is the program's.
+                if held then c.grab_by(g, TEXT_SLOT, b)
+
+                if held && self.moved_cell(px, py)
+                    self.report(vterm.MouseKind.Motion, program_button(k), px, py, mods)
+                elif !held
+                    self.sent[usize(k)] = false
+                    self.report(vterm.MouseKind.Release, program_button(k), px, py, mods)
+
+        if self.pressing then self.follow(c, px, py)
+
+        val busy = self.sent[0] || self.sent[1] || self.sent[2]
+
+        if tracked && !busy && !self.pressing && !mods.shift && over && self.moved_cell(px, py)
+            self.report(vterm.MouseKind.Motion, vterm.NoButton, px, py, mods)
+
+        val link = if over && !busy && !self.dragged then self.link_under(px, py) else None
+
+        self.hovered_on(link)
+        c.cursor(g, if link.is_some() then Cursor.Pointer elif tracked && !mods.shift then Cursor.Arrow
+                    else Cursor.Text)
+    end pointer
+
+    // A press that is the view's own.
+    private begin(*self, c: *Canvas, x: int, y: int, link: Option[LinkSpan], tracked: bool)
+        val mods = c.modifiers()
+        val n = c.tap_count()
+
+        self.pressing = true
+        self.dragged = false
+        self.down_x = x
+        self.down_y = y
+        self.pressed_link = ""
+
+        // **Shift extends a selection only where it is not already what took the mouse back.**
+        if mods.shift && !tracked && self.selection().is_some()
+            self.select_to(x, y)
+            return
+
+        link match
+            Some(s) -> if n <= 1 && (mods.command || !tracked && !mods.shift) then self.pressed_link = s.uri
+            None -> ()
+
+        self.unit = if n <= 1 then Unit.Letter elif n == 2 then Unit.Word else Unit.Line
+        self.select_from(x, y)
+    end begin
+
+    // The press followed: a drag selects, scrolling when it is past an edge, and letting go of one
+    // that never moved opens the link it landed on.
+    private follow(*self, c: *Canvas, x: int, y: int)
+        if !c.held(PointerButton.Primary)
+            val uri = self.pressed_link
+
+            self.pressing = false
+            self.pressed_link = ""
+
+            if !self.dragged && uri.len > 0 then (self.on_open)(uri)
+
+            self.dragged = false
+            return
+
+        c.grab(self.grid, TEXT_SLOT)
+
+        if distance(x, self.down_x) > SLOP || distance(y, self.down_y) > SLOP then self.dragged = true
+        if !self.dragged then return
+
+        if !self.term.on_alt
+            if y < self.grid.y then self.term.scroll_view(1)
+            elif y >= self.grid.y + self.term.rows * self.pitch then self.term.scroll_view(-1)
+
+        self.select_to(x, y)
+    end follow
+
+    // ## Scrolling
+
+    // **A turn of the wheel goes to the program that asked for the mouse, moves through the scrollback
+    // where there is one, and is arrow keys on the alternate screen**, which has none -- so a pager
+    // that never heard of a mouse still scrolls.
+    private wheel(*self, c: *Canvas, r: Rect)
+        val (_, dy) = c.wheel(r)
+
+        if dy == 0 then return
+
+        self.wheeled += dy
+
+        val lines = self.wheeled / self.pitch
+
+        self.wheeled -= lines * self.pitch
+
+        val mods = c.modifiers()
+        val n = if lines < 0 then -lines else lines
+
+        if self.term.modes.mouse != vterm.NoTracking && !mods.shift
+            val (px, py) = c.pointer()
+            val b = if lines > 0 then vterm.WheelUp else vterm.WheelDown
+
+            for _ in 0..<n
+                self.report(vterm.MouseKind.Press, b, px, py, mods)
+        elif self.term.on_alt
+            val key = if lines > 0 then vterm.Key.Up else vterm.Key.Down
+
+            for _ in 0..<n
+                self.send(self.term.encode_key(key, 0))
+        else
+            self.term.scroll_view(lines)
+    end wheel
+
+    // The scrollbar's thumb as its top and its height, or `None` when there is nothing to scroll.
+    private thumb(self, r: Rect) -> Option[(int, int)]
+        val t = self.term
+        val back = t.scrollback_len()
+
+        if t.on_alt || back == 0 then return None
+
+        val share = int(i64(r.h) * i64(t.rows) / i64(t.line_count()))
+        val h = if share < THUMB then THUMB else share
+
+        if h >= r.h then return None
+
+        Some((r.y + int(i64(r.h - h) * i64(back - t.view_offset) / i64(back)), h))
+    end thumb
+
+    private slide(*self, c: *Canvas, r: Rect)
+        val strip = Rect(r.right() - BAR, r.y, BAR, r.h)
+
+        self.thumb(r) match
+            Some((top, h)) ->
+                val (_, py) = c.pointer()
+
+                if c.tapped(strip)
+                    val (_, y) = c.tap_point()
+
+                    // A press beside the thumb brings its middle there.
+                    self.sliding = true
+                    self.grip = if y >= top && y < top + h then y - top else h / 2
+
+                if self.sliding
+                    val back = self.term.scrollback_len()
+                    val room = r.h - h
+                    val down = py - self.grip - r.y
+                    val at = if down < 0 then 0 elif down > room then room else down
+                    val first = int((i64(at) * i64(back) + i64(room / 2)) / i64(room))
+
+                    c.grab(strip, BAR_SLOT)
+                    self.term.scroll_view(back - first - self.term.view_offset)
+
+                    if !c.held(PointerButton.Primary) then self.sliding = false
+            None -> self.sliding = false
+    end slide
+
+    // ## A frame
+
+    private frame(&self, c: *Canvas, r: Rect)
+        val m = c.text_size(self.rule)
+
+        self.advance = if m.w < RULE_LEN then 1.0 else real(m.w) / real(RULE_LEN)
+        self.pitch = if m.h < 1 then 1 else m.h
+        self.fit(c, r)
+        self.grid = Rect(r.x, r.y, r.w - BAR, r.h)
+
+        for k in 0..<3
+            if c.tapped_by(r, pointer_button(k)) then c.take_focus(self.id)
+
+        val mine = c.focus() == self.id
+
+        self.tell_focus(mine)
+
+        if mine
+            // The keyboard may go while the view is not being painted, and the program is told then.
+            c.watch_focus(self.id, () -> self.tell_focus(false))
+
+            for p in c.keys()
+                self.press(p)
+
+        self.slide(c, r)
+        self.pointer(c)
+        self.wheel(c, r)
+        self.draw(c, r, mine)
+        c.hit(r, () -> ())
+    end frame
+
+    private draw(*self, c: *Canvas, r: Rect, mine: bool)
+        val t = self.term
+        val theme = c.theme()
+        val look = Look(theme.ink, theme.ground, if is_dark(theme.ground) then self.dark else self.light,
+                        t.modes.reverse_video)
+
+        self.lay_rows(c, look)
+
+        val sel = self.selection()
+
+        c.clip(r)
+        c.fill(r, look.base)
+
+        for i in 0..<t.rows
+            self.row(c, i, sel, theme.selection)
+
+        for s in self.hover
+            val y = self.grid.y + s.row * self.pitch
+            val (fg, _) = pen_colors(t.visible_row(s.row).cells[usize(s.start)].pen, look)
+
+            self.span(c, s.start, s.end - s.start, y + self.pitch - 1, 1, fg)
+
+        self.caret(c, mine)
+
+        self.thumb(r) match
+            Some((top, h)) -> c.fill(Rect(r.right() - BAR + 2, top, BAR - 4, h), theme.edge, (BAR - 4) / 2)
+            None -> ()
+
+        c.unclip()
+    end draw
+
+    // The rows on screen laid out, the ones that still stand kept -- wherever they have scrolled to.
+    private lay_rows(*self, c: *Canvas, look: Look)
+        val t = self.term
+        val old = if look == self.look then self.laid else buf()
+        val now: Buf[Laid] = buf()
+        var k = 0usize
+
+        for i in 0..<t.rows
+            val r = t.visible_row(i)
+            var j = k
+
+            while j < old.len() && !same_row(old[j].row, r.cells)
+                j += 1
+
+            if j < old.len()
+                k = j + 1
+                now.push(if stands(old[j], t, r.cells) then old[j] else lay(c, t, r, look))
+            else
+                now.push(lay(c, t, r, look))
+
+        self.look = look
+        self.laid = now
+    end lay_rows
+
+    private span(self, c: *Canvas, col: int, width: int, y: int, h: int, color: u32)
+        val x = self.x_of(col)
+
+        c.fill(Rect(x, y, self.x_of(col + width) - x, h), color)
+
+    private row(self, c: *Canvas, i: int, sel: Option[(Spot, Spot)], tint: u32)
+        val l = self.laid[usize(i)]
+        val y = self.grid.y + i * self.pitch
+        val h = self.pitch
+
+        for b in l.bars
+            if b.mark == Mark.Ground then self.span(c, b.col, b.width, y, h, b.color)
+
+        sel match
+            Some((a, b)) ->
+                val line = self.term.view_line(i)
+
+                if line >= a.line && line <= b.line
+                    val lo = if line == a.line then a.col else 0
+                    val hi = if line == b.line then b.col else self.term.cols
+
+                    if hi > lo then self.span(c, lo, hi - lo, y, h, tint)
+            None -> ()
+
+        for p in l.pieces
+            c.ink(p.color)
+            c.text(Rect(self.x_of(p.col), y, self.x_of(p.col + p.width) - self.x_of(p.col), h), p.text)
+            c.unink()
+
+        for b in l.bars
+            b.mark match
+                Mark.Ground -> ()
+                Mark.Under -> self.span(c, b.col, b.width, y + h - 2, 1, b.color)
+                Mark.Double ->
+                    self.span(c, b.col, b.width, y + h - 3, 1, b.color)
+                    self.span(c, b.col, b.width, y + h - 1, 1, b.color)
+                Mark.Strike -> self.span(c, b.col, b.width, y + h / 2, 1, b.color)
+                Mark.Over -> self.span(c, b.col, b.width, y, 1, b.color)
+    end row
+
+    // The cursor in the shape the program chose (DECSCUSR: 0 to 2 a block, 3 and 4 an underline, 5 and
+    // 6 a bar), and hollow whatever its shape when the keys go elsewhere.
+    private caret(self, c: *Canvas, mine: bool)
+        val t = self.term
+        val row = t.y + t.view_offset
+
+        if !t.modes.cursor_visible || row >= t.rows then return
+
+        val cells = t.visible_row(row).cells
+        val col = if cells[usize(t.x)].width == 0 && t.x > 0 then t.x - 1 else t.x
+        val cell = cells[usize(col)]
+        val w = if cell.width == 2 then 2 else 1
+        val x = self.x_of(col)
+        val y = self.grid.y + row * self.pitch
+        val box = Rect(x, y, self.x_of(col + w) - x, self.pitch)
+        val color = self.look.front
+
+        if !mine
+            c.stroke(box, color)
+        elif t.cursor_style == 3 || t.cursor_style == 4
+            c.fill(Rect(x, y + self.pitch - 2, box.w, 2), color)
+        elif t.cursor_style >= 5
+            c.fill(Rect(x, y, 2, self.pitch), color)
+        else
+            c.fill(box, color)
+
+            if cell.cp != 0 && cell.cp != 0x20 && cell.pen.flags & vterm.hidden == 0
+                c.ink(self.look.base)
+                c.text(box, t.cell_text(cell))
+                c.unink()
+    end caret
+end TerminalView
+
+impl View for TerminalView
+    // What the terminal's own size takes, and never more than there is: a view that is flexed or
+    // framed is given its rectangle whatever this says.
+    measure(&self, c: *Canvas, avail: Size) -> Size
+        val m = c.text_size(self.rule)
+        val w = int(real(m.w) / real(RULE_LEN) * real(self.term.cols) + 0.999) + BAR
+        val h = m.h * self.term.rows
+
+        Size(if w > avail.w then avail.w else w, if h > avail.h then avail.h else h)
+    end measure
+
+    override weight(&self) -> int = 1
+
+    paint(&self, c: *Canvas, r: Rect) = self.frame(c, r)
+
+/** A view of `term`.
+ *
+ * - `id` routes the keyboard, and must be unique among a window's editable views.
+ * - `on_input` is given every byte for the program: keys, pastes, mouse reports, and the answers to
+ *   what it asked. **It is called while a frame is painted**, so it must not wait.
+ * - `on_resize` is told the rows and columns there is room for, on the first frame and whenever that
+ *   changes. The terminal has already been resized.
+ * - `on_open` is given the address of a link that was clicked. The view opens nothing.
+ * - `on_hover` is given the address of the link under the pointer, and "" when it leaves: a link's
+ *   text need not be where it goes, and this is where to show that.
+ * - `on_copy` is given text for the clipboard, and `on_paste` asks for the clipboard to be handed to
+ *   `paste`.
+ */
+terminal_view(term: &Terminal, id: int, on_input: &Fn([]const u8) -> unit,
+              on_resize: &Fn(int, int) -> unit = (rows, cols) -> (),
+              on_open: &Fn(string) -> unit = uri -> (), on_hover: &Fn(string) -> unit = uri -> (),
+              on_copy: &Fn(string) -> unit = text -> (),
+              on_paste: &Fn() -> unit = () -> ()) -> &TerminalView
+    val schemes: Buf[string] = buf()
+    val nowhere = Pin(buf(), Spot(0, 0))
+    val dark = dark_palette()
+    val rule: Buf[u8] = buf()
+
+    for _ in 0..<RULE_LEN
+        rule.push(u8('M'))
+
+    schemes.push("http")
+    schemes.push("https")
+    schemes.push("mailto")
+
+    TerminalView(term, id, on_input, on_resize, on_open, on_hover, on_copy, on_paste, dark,
+                 light_palette(), schemes, 0, 0, false, from_utf8_unchecked(rule.view()), Rect(0, 0, 0, 0), 8.0, 16,
+                 Look(0, 0, dark, false), buf(), false, nowhere, nowhere, nowhere, nowhere, Unit.Letter,
+                 false, false, 0, 0, "", [false, false, false], -1, -1, false, 0, 0, buf(), "")
+end terminal_view
+
+// ## Helpers
+
+private bits(shift: bool, alt: bool, ctrl: bool) -> int =
+    (if shift then mod_shift else 0) + (if alt then mod_alt else 0) + (if ctrl then mod_ctrl else 0)
+
+private distance(a: int, b: int) -> int = if a > b then a - b else b - a
+
+private pointer_button(k: int) -> PointerButton =
+    if k == 0 then PointerButton.Primary elif k == 1 then PointerButton.Middle else PointerButton.Secondary
+
+private program_button(k: int) -> vterm.Button =
+    if k == 0 then vterm.LeftButton elif k == 1 then vterm.MiddleButton else vterm.RightButton
+
+// Whether any piece of the link `id` is on the view's row `i`.
+private touches(t: &Terminal, i: int, id: u64) -> bool
+    for l in t.links_on_row(i)
+        if l.id == id then return true
+
+    false
+
+// Whether two of the program's links are one: the same address, and either the same opening or the
+// same `id=`.
+private same_link(t: &Terminal, a: u64, b: u64) -> bool
+    if a == b then return true
+
+    val i = usize(a - 1)
+    val j = usize(b - 1)
+
+    t.link_ids[i].len > 0 && t.link_ids[i] == t.link_ids[j] && t.uris[i] == t.uris[j]
+end same_link
+
+private special(k: Key) -> vterm.Key = k match
+    Key.Backspace -> vterm.Key.Backspace
+    Key.Delete -> vterm.Key.Delete
+    Key.Left -> vterm.Key.Left
+    Key.Right -> vterm.Key.Right
+    Key.Up -> vterm.Key.Up
+    Key.Down -> vterm.Key.Down
+    Key.Home -> vterm.Key.Home
+    Key.End -> vterm.Key.End
+    Key.Enter -> vterm.Key.Enter
+    Key.Tab -> vterm.Key.Tab
+    Key.Escape -> vterm.Key.Escape
+    Key.Insert -> vterm.Key.Insert
+    Key.PageUp -> vterm.Key.PageUp
+    Key.PageDown -> vterm.Key.PageDown
+    Key.F(n) -> vterm.Key.F(n)
+    Key.Typed(_) -> vterm.Key.F(0)
