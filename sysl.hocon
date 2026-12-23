@@ -19,7 +19,7 @@ package {
 }
 
 dependencies {
-  syslui { git = "github.com/sysl-lang/syslui", version = "0.2.12" }
+  syslui { git = "github.com/sysl-lang/syslui", version = "0.3.0" }
   vterm  { git = "github.com/sysl-lang/vterm",  version = "0.1.3" }
 }
 

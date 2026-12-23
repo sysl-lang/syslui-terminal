@@ -11,7 +11,7 @@ dependencies {
 ```
 
 The module is `sh.sysl.ui_terminal`. A program naming this package gets syslUI and vterm with it. It
-needs sysl 0.23.0, and in a `syslui-sdl` window syslui-sdl 0.2.42 or later, which delivers Ctrl
+needs sysl 0.23.0, and in a `syslui-sdl` window syslui-sdl 0.3.0 or later, which delivers Ctrl
 chords, Meta and the window's focus.
 
 ## With a program running in it
