@@ -8,7 +8,7 @@ import sysl.buf.{Buf, buf}
 import sysl.fs.IoError
 import sysl.posix.tty.WindowSize
 import sysl.process.{Status, Var}
-import sysl.time.millis
+import sysl.time.{Duration, millis, monotonic}
 
 // A terminal view with a program running in it: the view, a pseudo-terminal, and the two joined.
 //
@@ -19,9 +19,10 @@ import sysl.time.millis
 // `tick` once a frame is all the running there is to do. It never waits, so the window goes on
 // drawing whatever the program does.
 
-// The most reads of the program's output one frame makes. Each is a few hundred kilobytes, so a flood
-// is caught up with quickly and a frame is still soon over.
-private const READS: int = 4
+/** How long `tick` reads the program's output for unless told otherwise: half a frame of a display
+ * drawing 60 a second, which leaves the other half to draw it in.
+ */
+val TICK: Duration = millis(8)
 
 struct Shell
     view: &TerminalView
@@ -31,7 +32,10 @@ struct Shell
      */
     pty: &Pty
 
-    /** How many bytes of output the last `tick` showed: nothing to draw again when it is 0. */
+    /** How many bytes of output the last `tick` showed: nothing to draw again when it is 0. **When it
+     * is not, there may be more that the tick had no time for**, so tick again at the next frame
+     * rather than wait for something to happen.
+     */
     arrived: usize
 
     // The first thing that could not be sent to the program. The view's callbacks hold this and the
@@ -45,21 +49,30 @@ struct Shell
      * for. False once the program has closed its terminal, or it can no longer be read. **A failure to
      * send does not stop the reading**: a program that has gone takes no more input, and may still
      * have output to be shown.
+     *
+     * **It reads for about `spend` and leaves the rest for the next tick**, so that a program writing
+     * without end holds up neither the drawing nor a key pressed to stop it. However little `spend`
+     * is, some is read, which keeps a program that nobody is looking at from being held for long on a
+     * full terminal: with many shells to tick in one frame, give each less.
      */
-    tick(*self) -> bool
+    tick(*self, spend: Duration = TICK) -> bool
         self.arrived = 0
 
         if self.lost.is_some() then return false
 
-        for _ in 0..<READS
-            self.pty.pump(&*self.view.term,millis(0)) match
-                Ok(n) ->
-                    if n == 0 then break
+        val deadline = monotonic() + spend
 
+        // Reading may catch up with the program in the middle of its writing, so it is asked again.
+        loop
+            self.pty.pump(&*self.view.term, millis(0), deadline - monotonic()) match
+                Ok(n) ->
                     self.arrived += n
+
+                    if n == 0 || monotonic() >= deadline then break
                 Err(e) ->
                     self.lost = Some(e)
                     return false
+        end loop
 
         !self.pty.ended()
     end tick

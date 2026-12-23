@@ -75,6 +75,75 @@ never_waits()
     assert(monotonic() - then_ < seconds(5), "came back")
 end never_waits
 
+// The most one read of a tick's takes, as `Pty.pump` says of a pump that has a time to keep to.
+private const ONE_READ: usize = 4096
+
+@test("a tick stops when its time is up with output still to read, and the next goes on from there")
+ticks_by_time()
+    val s = open_shell(3, "/bin/sh", ["-c", "seq 1 20000; exec sleep 30"], scrollback_rows = 30000).unwrap()
+
+    s.resize(24, 80)
+
+    var most = 0usize
+    var left = 0
+    val deadline = monotonic() + seconds(30)
+
+    // No time at all is one read, so what stops these ticks is the time and not the bytes.
+    while s.view.term.text(22) != "20000" && monotonic() < deadline
+        assert(s.tick(millis(0)), "running")
+
+        if s.arrived > most then most = s.arrived
+        if s.arrived > 0 then left += 1
+
+    assert(most > 0 && most <= ONE_READ, s"$most bytes in one tick")
+    assert(left > 20, s"$left ticks took it")
+
+    // Every line of it, in order.
+    for i in 0..<20000
+        assert(s.view.term.row_text(s.view.term.line(i)) == s"${i + 1}", s"line $i")
+end ticks_by_time
+
+@test("a key pressed during a flood goes to the program before any more of the flood is read")
+key_before_output()
+    val s = open_shell(3, "/bin/sh", ["-c", "trap 'echo; echo caught; exit' INT; yes"]).unwrap()
+    var c = recorder()
+
+    assert(until(s, &c, "y"), "flooding")
+    c.take_focus(3)
+    c.key(press(Key.Typed("c"), ctrl = true))
+    render(s.view, &c, Rect(0, 0, 330, 80))
+    assert(s.pty.unsent() == 0, "sent, with no tick between")
+    assert(until(s, &c, "caught"), "answered")
+    assert(over(s), "ended")
+end key_before_output
+
+@test("a shell nobody looks at goes on with its work, ticked for no time at all")
+behind()
+    val s = open_shell(3, "/bin/sh", ["-c", "yes 2>/dev/null | head -c 200000; echo end; exec sleep 30"]).unwrap()
+
+    s.resize(24, 80)
+
+    // Never drawn. **Lines are counted and not bytes**: macOS's terminal sends a carriage return again
+    // now and then when it has filled up.
+    val t = s.view.term
+    var most = 0usize
+    val deadline = monotonic() + seconds(30)
+
+    while t.text(22) != "end" && monotonic() < deadline
+        assert(s.tick(millis(0)), "running")
+
+        if s.arrived > most then most = s.arrived
+
+    assert(most <= ONE_READ, s"$most bytes in one tick")
+
+    // 100000 lines, the last one and the empty one after it, less the 24 on the screen.
+    val above = t.lines_dropped() + u64(t.scrollback_len())
+
+    assert(above == 99978, s"$above lines above the screen")
+    s.tick()
+    assert(s.arrived == 0, "and nothing more")
+end behind
+
 @test("a shell not being painted is sized, typed at and told apart by its owner")
 unpainted()
     val s = open_shell(3, "/bin/sh").unwrap()

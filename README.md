@@ -26,12 +26,14 @@ run(app("Terminal", () -> sh.view, () -> 0x22262F, on_frame = dt -> sh.tick())).
 ```
 
 `sh.sysl.ui_terminal.shell` joins the view to a pseudo-terminal. Call `tick` once a frame; it never
-waits, and `arrived` is how many bytes it showed. The terminal needs a monospaced face.
+waits, and `arrived` is how many bytes it showed. It reads for 8 ms at most, so a program writing without
+end leaves the window its frames; while `arrived` is not 0 there may be more, so tick again at the next
+frame. The terminal needs a monospaced face.
 
 | `Shell` | |
 |---|---|
 | `view`, `pty` | the `TerminalView`, and the `vterm.pty.Pty` behind it |
-| `tick()` | shows what the program wrote; false once it has closed its terminal |
+| `tick(spend = TICK)` | shows what the program wrote, reading for about `spend`; false once it has closed its terminal |
 | `resize(rows, cols)` | for a view that is not being painted; a painted one sets the size itself |
 | `write(bytes)` | typed input |
 | `pid()`, `fd()` | the program's process, the terminal's descriptor |
