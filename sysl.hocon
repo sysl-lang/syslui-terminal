@@ -2,7 +2,7 @@
 // wheel into what its program expects.
 //
 //     dependencies {
-//       syslui-terminal { git = "github.com/sysl-lang/syslui-terminal", version = "0.1.0" }
+//       syslui-terminal { git = "github.com/sysl-lang/syslui-terminal", version = "0.1.1" }
 //     }
 //
 // The module a program imports is `sh.sysl.ui_terminal`, and `sh.sysl.ui_terminal.shell` for a view
@@ -12,7 +12,7 @@
 // does not depend on a terminal emulator.
 package {
   name    = "syslui-terminal"
-  version = "0.1.0"
+  version = "0.1.1"
 
   // `vterm`'s floor: the first release whose library opens a pseudo-terminal.
   sysl = "0.23.0"
@@ -20,7 +20,7 @@ package {
 
 dependencies {
   syslui { git = "github.com/sysl-lang/syslui", version = "0.2.12" }
-  vterm  { git = "github.com/sysl-lang/vterm",  version = "0.1.1" }
+  vterm  { git = "github.com/sysl-lang/vterm",  version = "0.1.2" }
 }
 
 // **`posix` arrives with syslUI**, whose PlutoVG backend can read a font file. The view itself opens

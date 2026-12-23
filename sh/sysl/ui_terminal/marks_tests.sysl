@@ -1,0 +1,301 @@
+module sh.sysl.ui_terminal
+@tests
+
+import sh.sysl.ui.{Recorder, Rect, recorder, render}
+import sh.sysl.vterm.{Search, TextRange, search, terminal}
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8
+
+// Selecting and highlighting from the owner's side: `select`, `select_all`, `highlight`, `resize`.
+//
+// The canvas is 8 by 16 a cell and the view is placed at (100, 40), 5 rows of 10 columns.
+
+private const INK: u32 = 0xE6E8EF
+private const SELECTED: u32 = 0x2F4A73
+
+// The theme's warning colour, and the ground with 35 and 65 parts in a hundred of it.
+private const WARNING: u32 = 0xC9922E
+private const FOUND: u32 = 0x5C4B2E
+private const CURRENT: u32 = 0x8E6C2E
+
+private struct Marks
+    view: &TerminalView
+    c: Recorder
+    w: int
+    sizes: Buf[string]
+
+    paint(*self)
+        self.c.ops.clear()
+        render(self.view, &self.c, Rect(100, 40, self.w, 80))
+
+    out(*self, s: string)
+        self.view.feed(s.bytes)
+        self.paint()
+
+    // Whether it filled `width` cells from a cell.
+    filled(self, col: int, row: int, width: int, color: u32) -> bool =
+        self.has(s"fill ${100 + col * 8},${40 + row * 16} ${width * 8}x16 #${color}")
+
+    has(self, op: string) -> bool
+        for s in self.c.ops
+            if s == op then return true
+
+        false
+    end has
+
+    // How many operations used a colour.
+    used(self, color: u32) -> int
+        var n = 0
+
+        for s in self.c.ops
+            if s.contains(s"#${color}") then n += 1
+
+        n
+    end used
+
+    dump(self) -> string = self.c.dump()
+end Marks
+
+private marks(back: int = 100) -> &Marks
+    val sizes: Buf[string] = buf()
+    val v = terminal_view(terminal(5, 10, back), 7, b -> (), (r, c) -> sizes.push(s"${r}x${c}"))
+    val m: &Marks = Marks(v, recorder(), 90, sizes)
+
+    m.paint()
+    m
+
+private same(got: string, want: string) = assert(got == want, s"got '${got}', want '${want}'")
+
+private one(a: int, b: int, c: int, d: int) -> Buf[TextRange]
+    val out: Buf[TextRange] = buf()
+
+    out.push(TextRange(a, b, c, d))
+    out
+
+// ## Selecting
+
+@test("select takes a range in either order, over lines, and is drawn")
+selects()
+    val m = marks()
+
+    m.out("hello\r\nworld")
+    m.view.select(0, 1, 1, 3)
+    m.paint()
+    same(m.view.selected(), "ello\nwor")
+    assert(m.filled(1, 0, 9, SELECTED) && m.filled(0, 1, 3, SELECTED), m.dump())
+    m.view.select(1, 3, 0, 1)
+    same(m.view.selected(), "ello\nwor")
+    m.view.select(0, 2, 0, 2)
+    same(m.view.selected(), "")
+
+@test("select brings places outside what is kept inside, and takes a wide character whole")
+selects_within()
+    val m = marks()
+
+    m.out("a中b")
+    m.view.select(0, 2, 0, 4)
+    same(m.view.selected(), "中b")
+    m.view.select(0, 0, 0, 2)
+    same(m.view.selected(), "a中")
+    m.view.select(-5, -3, 99, 99)
+    same(m.view.selected(), "a中b\n\n\n\n")
+    m.view.select(0, -3, 0, 99)
+    same(m.view.selected(), "a中b")
+
+@test("a selection made by select follows its text into the scrollback, and a drag replaces it")
+selects_scrolled()
+    val m = marks()
+
+    m.out("keep")
+    m.view.select(0, 0, 0, 4)
+    m.out("\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6")
+    same(m.view.selected(), "keep")
+
+@test("select_all takes the scrollback and the screen, to the last line written on")
+selects_all()
+    val m = marks()
+
+    m.out("1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7 abcdefghijkl")
+    m.view.select_all()
+    same(m.view.selected(), "1\n2\n3\n4\n5\n6\n7 abcdefghijkl")
+
+    // Trailing blank rows of the screen are not part of it, and an empty terminal selects nothing.
+    m.out("\x1bc top")
+    m.view.select_all()
+    same(m.view.selected(), " top")
+    m.out("\x1bc")
+    m.view.select_all()
+    same(m.view.selected(), "")
+
+@test("select_all on the alternate screen is that screen alone")
+selects_all_alt()
+    val m = marks()
+
+    m.out("1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\x1b[?1049h\x1b[Halt")
+    m.view.select_all()
+    same(m.view.selected(), "alt")
+
+// ## Highlighting
+
+@test("ranges are drawn in the theme's warning colour, the current one stronger and ringed")
+highlights()
+    val m = marks()
+
+    m.out("ab cd ab")
+
+    val ranges: Buf[TextRange] = buf()
+
+    ranges.push(TextRange(0, 0, 0, 2))
+    ranges.push(TextRange(0, 6, 0, 8))
+    m.view.highlight(ranges.view(), 1)
+    m.paint()
+    assert(m.filled(0, 0, 2, FOUND), m.dump())
+    assert(m.filled(6, 0, 2, CURRENT), m.dump())
+    assert(m.used(FOUND) == 1 && m.used(CURRENT) == 1 && m.used(WARNING) == 1, m.dump())
+    assert(m.used(SELECTED) == 0, m.dump())
+    m.view.clear_highlights()
+    m.paint()
+    assert(m.used(FOUND) + m.used(CURRENT) + m.used(WARNING) == 0, m.dump())
+
+    // With none current there is no ring.
+    m.view.highlight(ranges.view())
+    m.paint()
+    assert(m.used(FOUND) == 2 && m.used(WARNING) == 0, m.dump())
+
+@test("a highlight is drawn over the selection, and on each row of a range that wraps")
+highlights_wrapped()
+    val m = marks()
+
+    m.out("abcdefghijklm")
+    m.view.select_all()
+    m.view.highlight(one(0, 8, 1, 2).view(), 0)
+    m.paint()
+    assert(m.filled(8, 0, 2, CURRENT) && m.filled(0, 1, 2, CURRENT), m.dump())
+
+    val v = m.c.ops.view()
+    var selected = 0
+    var shone = 0
+
+    for i in 0..<int(v.len)
+        if v[i].ends_with(s"#${SELECTED}") then selected = i
+        if v[i].ends_with(s"#${CURRENT}") && shone == 0 then shone = i
+
+    assert(shone > 0 && selected > 0, m.dump())
+
+@test("highlights follow their lines through a scrollback that is full, and go with them")
+highlights_scroll()
+    val m = marks(4)
+
+    m.out("1\r\n2\r\nkeep\r\n3")
+    m.view.highlight(one(2, 0, 2, 4).view())
+    m.paint()
+    assert(m.filled(0, 2, 4, FOUND), m.dump())
+    m.out("\r\n4\r\n5")
+    assert(m.filled(0, 1, 4, FOUND), m.dump())
+    m.out("\r\n6\r\n7\r\n8\r\n9")
+    assert(m.used(FOUND) == 0, m.dump())
+    m.view.term.scroll_view(3)
+    m.paint()
+    assert(m.filled(0, 0, 4, FOUND), m.dump())
+
+    // Eight more lines and the row has left the scrollback: nothing else takes its mark.
+    m.out("\r\n10\r\n11\r\n12\r\n13\r\n14\r\n15\r\n16\r\n17")
+    m.view.term.scroll_view(100)
+    m.paint()
+    assert(m.used(FOUND) == 0, m.dump())
+
+@test("a highlight moves with its row in a scroll region, and is hidden on the other screen")
+highlights_move()
+    val m = marks()
+
+    m.out("top\r\nmark\r\nend")
+    m.view.highlight(one(1, 0, 1, 4).view())
+    m.out("\x1b[1;1H\x1b[L")
+    assert(m.filled(0, 2, 4, FOUND), m.dump())
+    m.out("\x1b[?1049h")
+    assert(m.used(FOUND) == 0, m.dump())
+    m.out("\x1b[?1049l")
+    assert(m.filled(0, 2, 4, FOUND), m.dump())
+
+@test("a new size or a reset lets every highlight go")
+highlights_dropped()
+    val m = marks()
+
+    m.out("mark")
+    m.view.highlight(one(0, 0, 0, 4).view())
+    m.w += 16
+    m.paint()
+    assert(m.used(FOUND) == 0, m.dump())
+    m.view.highlight(one(0, 0, 0, 4).view())
+    m.paint()
+    assert(m.used(FOUND) == 1, m.dump())
+    m.out("\x1bcmark")
+    assert(m.used(FOUND) == 0, m.dump())
+
+@test("ranges out of order are all drawn, and ones that are nowhere are left out")
+highlights_any_order()
+    val m = marks()
+
+    m.out("a\r\nb\r\nc")
+
+    val ranges: Buf[TextRange] = buf()
+
+    ranges.push(TextRange(2, 0, 2, 1))
+    ranges.push(TextRange(99, 0, 99, 1))
+    ranges.push(TextRange(-1, 0, -1, 1))
+    ranges.push(TextRange(0, 0, 0, 1))
+    m.view.highlight(ranges.view(), 3)
+    m.paint()
+    assert(m.filled(0, 2, 1, FOUND) && m.filled(0, 0, 1, CURRENT), m.dump())
+    assert(m.used(FOUND) == 1, m.dump())
+
+@test("of very many ranges only those in sight are drawn, wherever the view is")
+highlights_many()
+    val m = marks(3000)
+
+    for _ in 0..<2000
+        m.view.feed("hit\r\n".bytes)
+
+    var q = search("hit")
+
+    while q.step(&*m.view.term)
+        ()
+
+    val found = q.ranges(&*m.view.term)
+
+    assert(found.len() == 2000, "all found")
+    m.view.highlight(found.view(), 0)
+    m.paint()
+    assert(m.used(FOUND) == 4, m.dump())
+    m.view.term.scroll_view(1000)
+    m.paint()
+    assert(m.used(FOUND) == 5, m.dump())
+    m.view.term.scroll_view(2000)
+    m.paint()
+    assert(m.used(CURRENT) == 1 && m.used(FOUND) == 4, m.dump())
+
+// ## A size from the owner
+
+@test("resize sizes the terminal and tells the owner once, and a paint sets the view's size again")
+resizes()
+    val m = marks()
+
+    m.sizes.clear()
+    m.view.resize(8, 30)
+    assert(m.view.term.rows == 8 && m.view.term.cols == 30, "resized")
+    m.view.resize(8, 30)
+    m.view.resize(0, 30)
+    m.view.resize(8, 1)
+    assert(m.sizes.len() == 1 && m.sizes[0] == "8x30", "told once")
+    m.paint()
+    assert(m.view.term.rows == 5 && m.view.term.cols == 10, "the view's")
+    assert(m.sizes.len() == 2 && m.sizes[1] == "5x10", "told back")
+
+@test("resize ends a selection")
+resize_deselects()
+    val m = marks()
+
+    m.out("hello")
+    m.view.select(0, 0, 0, 5)
+    m.view.resize(5, 12)
+    same(m.view.selected(), "")

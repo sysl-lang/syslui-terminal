@@ -69,6 +69,14 @@ end wordy
 
 private blank(cp: u32) -> bool = cp == 0 || cp == 0x20
 
+// Whether nothing is written on a line.
+private[ui_terminal] unwritten(t: &Terminal, line: int) -> bool
+    for c in t.line(line).cells
+        if c.cp != 0 then return false
+
+    true
+end unwritten
+
 // The kind of thing at a cell: 0 blank, 1 part of a word, 2 punctuation standing alone.
 private kind(t: &Terminal, s: Spot) -> int
     val row = t.line(s.line)

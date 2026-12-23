@@ -14,6 +14,7 @@ keys, mouse, wheel, paste ──► vterm's encoders ──► on_input ──�
 | `layout.sysl` | a row of cells as runs of text and bars of colour, and when one still stands |
 | `selection.sysl` | places that follow their rows; words, lines, and the text between two places |
 | `palette.sysl` | a program's colours to a canvas's |
+| `highlight.sysl` | ranges the owner marked, and what of them is in sight |
 | `shell/shell.sysl` | `Shell`: the view joined to `vterm.pty`, a module of its own because it needs POSIX |
 
 ## Decisions
@@ -48,6 +49,17 @@ otherwise still; both are drawn steady.
 storage from the screen to the end of the scrollback, so an end of a selection holds the row. When
 the row is gone -- scrolled out, reflowed, on the other screen -- the selection is dropped rather than
 moved to other text.
+
+**A highlight is held by line id and first row.** A search can find hundreds of thousands of places,
+so they are not each looked for every frame: they are kept in order of `lines_dropped() + line`, the
+ones near the view are found by halving, and each is checked against its row, which is looked for
+on the screen if a scroll region moved it. A highlight is on cells, not on text: a program that
+writes over them keeps the mark until the owner highlights again. A new size or a reset renumbers the
+lines, and lets them all go.
+
+**Highlights are the theme's warning colour** mixed into the ground, so neither is the selection's:
+35 parts in 100, and 65 with a ring for the current one. They are drawn over the selection, so that a
+match inside one can be seen.
 
 **Who has the mouse is decided at the press**, and kept to the release: the program if it asked,
 unless Shift was held or a link was pressed with the shortcut key.

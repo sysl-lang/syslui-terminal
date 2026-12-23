@@ -75,5 +75,48 @@ never_waits()
     assert(monotonic() - then_ < seconds(5), "came back")
 end never_waits
 
+@test("a shell not being painted is sized, typed at and told apart by its owner")
+unpainted()
+    val s = open_shell(3, "/bin/sh").unwrap()
+
+    assert(s.pid() > 0 && s.fd().unwrap() >= 0, "a process and a descriptor")
+    s.resize(7, 33)
+    assert(s.view.term.rows == 7 && s.view.term.cols == 33, "the terminal")
+    s.write("stty size\r".bytes).unwrap()
+
+    var seen = false
+    var shown = false
+    var deadline = monotonic() + seconds(10)
+
+    while !seen && monotonic() < deadline
+        s.tick()
+        shown = shown || s.arrived > 0
+
+        for i in 0..<s.view.term.rows
+            if s.view.term.text(i).contains("7 33") then seen = true
+
+        sleep(millis(5))
+
+    assert(seen, "the program was told")
+    assert(shown, "what arrived was counted")
+    assert(s.status().unwrap().is_none(), "running")
+    s.kill(9).unwrap()
+    deadline = monotonic() + seconds(10)
+
+    while s.status().unwrap().is_none() && monotonic() < deadline
+        s.tick()
+        sleep(millis(5))
+
+    assert(s.status().unwrap().is_some(), "killed")
+    assert(!s.pty.status().is_err(), "the pseudo-terminal is there to ask")
+
+    while s.tick() && monotonic() < deadline
+        sleep(millis(5))
+
+    s.tick()
+    assert(s.arrived == 0, "nothing more")
+    s.close()
+end unpainted
+
 @test("a program that does not exist is an error")
 no_program() = assert(open_shell(3, "/no/such/program").is_err(), "refused")

@@ -26,7 +26,13 @@ private const READS: int = 4
 struct Shell
     view: &TerminalView
 
-    private pty: &Pty
+    /** The pseudo-terminal behind the view, for what the methods here do not cover. Output is read
+     * by `tick`; reading it elsewhere too would split it.
+     */
+    pty: &Pty
+
+    /** How many bytes of output the last `tick` showed: nothing to draw again when it is 0. */
+    arrived: usize
 
     // What has gone wrong, first to last. The view's callbacks hold this and the pseudo-terminal, and
     // not the shell, which holds the view.
@@ -36,17 +42,39 @@ struct Shell
      * for. False once the program has closed its terminal, or it can no longer be read.
      */
     tick(*self) -> bool
+        self.arrived = 0
+
         if self.errors.len() > 0 then return false
 
         for _ in 0..<READS
             self.pty.pump(&*self.view.term,millis(0)) match
-                Ok(n) -> if n == 0 then break
+                Ok(n) ->
+                    if n == 0 then break
+
+                    self.arrived += n
                 Err(e) ->
                     self.errors.push(e)
                     return false
 
         !self.pty.ended()
     end tick
+
+    /** Makes the terminal and the program's idea of it `rows` by `cols`, as `TerminalView.resize`
+     * does: for a shell whose view is not being painted. A painted view sets the size itself.
+     */
+    resize(*self, rows: int, cols: int) = self.view.resize(rows, cols)
+
+    /** Sends `bytes` to the program as typed input, without waiting. */
+    write(*self, bytes: []const u8) -> Result[unit, IoError] = self.pty.write(bytes)
+
+    /** The program's process id, which is its session's and its process group's too. */
+    pid(self) -> int = self.pty.pid()
+
+    /** The terminal's descriptor, to wait on beside others. */
+    fd(self) -> Result[int, IoError] = self.pty.fd()
+
+    /** Sends the program a signal; `TERM` when none is named. */
+    kill(*self, signal: int = 15) -> Result[unit, IoError] = self.pty.kill(signal)
 
     /** How the program ended, or `None` while it runs. */
     status(*self) -> Result[Option[Status], IoError] = self.pty.status()
@@ -73,7 +101,7 @@ open_shell(id: int, program: string = "/bin/sh", args: []const string = [], dir:
                              (rows, cols) -> if !pty.ended() then noted(errors, pty.resize(rows, cols)),
                              on_open, on_hover, on_copy, on_paste)
 
-    Ok(Shell(view, pty, errors))
+    Ok(Shell(view, pty, 0, errors))
 end open_shell
 
 private noted(errors: Buf[IoError], r: Result[unit, IoError]) = r match

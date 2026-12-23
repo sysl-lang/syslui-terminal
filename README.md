@@ -6,7 +6,7 @@ what the program in it expects. Links in the output are clickable.
 
 ```hocon
 dependencies {
-  syslui-terminal { git = "github.com/sysl-lang/syslui-terminal", version = "0.1.0" }
+  syslui-terminal { git = "github.com/sysl-lang/syslui-terminal", version = "0.1.1" }
 }
 ```
 
@@ -26,7 +26,16 @@ run(app("Terminal", () -> sh.view, () -> 0x22262F, on_frame = dt -> sh.tick())).
 ```
 
 `sh.sysl.ui_terminal.shell` joins the view to a pseudo-terminal. Call `tick` once a frame; it never
-waits. `status`, `failure` and `close` are the rest of it. The terminal needs a monospaced face.
+waits, and `arrived` is how many bytes it showed. The terminal needs a monospaced face.
+
+| `Shell` | |
+|---|---|
+| `view`, `pty` | the `TerminalView`, and the `vterm.pty.Pty` behind it |
+| `tick()` | shows what the program wrote; false once it has closed its terminal |
+| `resize(rows, cols)` | for a view that is not being painted; a painted one sets the size itself |
+| `write(bytes)` | typed input |
+| `pid()`, `fd()` | the program's process, the terminal's descriptor |
+| `kill(signal)`, `status()`, `failure()`, `close()` | a signal (`TERM`), how it ended, what went wrong, hang up |
 
 ## The view by itself
 
@@ -60,6 +69,9 @@ view.feed(output)
 | `feed(bytes)` | shows what the program wrote, and sends back what it asked for |
 | `paste(text)` | a paste, bracketed when the program asked for that |
 | `selected()`, `deselect()` | the selection's text; none |
+| `select(from_line, from_col, to_line, to_col)`, `select_all()` | a selection made by the application; lines as `Terminal.line` numbers them, the end column excluded |
+| `highlight(ranges, current)`, `clear_highlights()` | marks `vterm.TextRange`s behind their text, one of them more strongly |
+| `resize(rows, cols)` | the size, for a view that is not being painted |
 | `to_bottom()` | shows the newest line |
 | `set_palettes(dark, light)` | the sixteen base colours for a dark theme and a light one |
 | `allow_scheme(name)` | makes links of another scheme clickable |
@@ -83,6 +95,17 @@ view.feed(output)
   mouse, a click with the shortcut key (⌘ on a Mac, Ctrl elsewhere) does.
 - **Selection.** Drag, double-click for a word, triple-click for a line, Shift and a click to extend.
   Rows the terminal wrapped copy as one line. A selection stays on its text as the text scrolls.
+- **Finding.** `vterm`'s `search` finds, a step a frame; `highlight` shows what it found and
+  `view.term.show_line` goes to one:
+
+  ```scala
+  var q = search("error", ignore_case = true)
+
+  val more = q.step(&*view.term)               // again next frame while true, and after output
+  val found = q.ranges(&*view.term)
+
+  view.highlight(found.view(), int(found.len()) - 1)
+  ```
 - **Keys.** ⌘C and ⌘V, or Ctrl-Shift-C and Ctrl-Shift-V, copy and paste. Ctrl-C is the program's.
   Shift-PageUp and Shift-PageDown go through the scrollback, and typing returns to the newest line.
 - **The mouse** goes to a program that asked for it; Shift takes it back. The wheel scrolls back

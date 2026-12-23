@@ -1,0 +1,123 @@
+module sh.sysl.ui_terminal
+
+import sh.sysl.vterm.{Cell, Terminal, TextRange}
+import sysl.buf.{Buf, buf}
+
+// Stretches of text the owner asked to have marked, such as what a search found.
+//
+// **A range follows its text.** It is held by line id, which stays a line's while a full scrollback
+// drops older ones, and by its first row's storage, which goes with the row wherever it moves on the
+// screen. So finding the ones in sight costs the same however many there are.
+
+private[ui_terminal] struct Shine
+    from: u64
+    from_col: int
+    to: u64
+    to_col: int
+    row: Buf[Cell]
+    current: bool
+
+private[ui_terminal] struct Shines
+    // Ordered by where each begins.
+    all: Buf[Shine]
+
+    // The most rows one of them runs on past its first.
+    longest: u64
+
+    // The terminal's `numbering` when the line ids were taken.
+    numbering: u64
+
+// The part of one range on one row of the view.
+private[ui_terminal] struct Glow
+    row: int
+    from: int
+    to: int
+    current: bool
+
+private[ui_terminal] no_shines() -> Shines = Shines(buf(), 0, 0)
+
+// `ranges`, in `t`'s line numbers as they are now, with the one at `current` set apart. One whose
+// lines `t` does not keep is left out.
+private[ui_terminal] shines(t: &Terminal, ranges: []const TextRange, current: int) -> Shines
+    val all: Buf[Shine] = buf()
+    val dropped = t.lines_dropped()
+    var longest = 0u64
+    var ordered = true
+
+    for i in 0..<ranges.len
+        val r = ranges[i]
+
+        if r.from_line < 0 || r.from_line >= t.line_count() || r.to_line < r.from_line then continue
+
+        val s = Shine(dropped + u64(r.from_line), r.from_col, dropped + u64(r.to_line), r.to_col,
+                      t.line(r.from_line).cells, int(i) == current)
+
+        if s.to - s.from > longest then longest = s.to - s.from
+        if all.len() > 0 && s.from < all[all.len() - 1].from then ordered = false
+
+        all.push(s)
+
+    if !ordered then all.sort_stable_by((a, b) -> a.from < b.from)
+
+    Shines(all, longest, t.numbering())
+end shines
+
+// The line a range begins on now, or `None` when its row is not where a view could show it.
+private line_of(t: &Terminal, s: Shine) -> Option[int]
+    val dropped = t.lines_dropped()
+
+    if s.from >= dropped && s.from - dropped < u64(t.line_count())
+        val a = int(s.from - dropped)
+
+        if same_row(t.line(a).cells, s.row) then return Some(a)
+
+    // A scroll region, or lines inserted and deleted, move rows about the screen.
+    for a in t.scrollback_len()..<t.line_count()
+        if same_row(t.line(a).cells, s.row) then return Some(a)
+
+    None
+end line_of
+
+// What of the ranges is on each row of the view.
+private[ui_terminal] glows(t: &Terminal, s: Shines) -> Buf[Glow]
+    val out: Buf[Glow] = buf()
+
+    if s.all.len() == 0 || s.numbering != t.numbering() then return out
+
+    val top = t.view_line(0)
+    val first = t.lines_dropped() + u64(top)
+
+    // A range that begins above the view can reach into it, and a row on the screen can have moved
+    // a screen's height from where it was.
+    val slack = s.longest + u64(t.rows)
+    val start = if first > slack then first - slack else 0u64
+    val stop = first + u64(2 * t.rows)
+    var lo = 0usize
+    var hi = s.all.len()
+
+    while lo < hi
+        val mid = lo + (hi - lo) / 2
+
+        if s.all[mid].from < start then lo = mid + 1 else hi = mid
+
+    while lo < s.all.len() && s.all[lo].from < stop
+        val h = s.all[lo]
+
+        lo += 1
+
+        line_of(t, h) match
+            Some(a) ->
+                val b = a + int(h.to - h.from)
+                val from = if a > top then a else top
+                val to = if b < top + t.rows - 1 then b else top + t.rows - 1
+
+                for line in from..to
+                    val x = if line == a then h.from_col else 0
+                    val y = if line == b then h.to_col else t.cols
+
+                    if y > x then out.push(Glow(line - top, x, y, h.current))
+            None -> ()
+    end while
+
+    out
+end glows
