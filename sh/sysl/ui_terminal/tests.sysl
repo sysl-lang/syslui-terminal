@@ -1,7 +1,7 @@
 module sh.sysl.ui_terminal
 
-import sh.sysl.ui.{Canvas, Cursor, Key, Modifiers, Overlay, PointerButton, Press, Recorder, Rect, Size,
-                   View, light, press, recorder, render, spacer, typed}
+import sh.sysl.ui.{Canvas, Cursor, FontStyle, Key, Modifiers, Overlay, PointerButton, Press, Recorder,
+                   Rect, Size, View, light, press, recorder, render, spacer, typed}
 import sh.sysl.vterm.{Terminal, terminal}
 import sysl.buf.{Buf, buf}
 import sysl.text.from_utf8
@@ -108,12 +108,12 @@ private struct Bench
     end drew
 
     // Whether it drew `text` at a cell in `color`: an `ink` and the `text` it tints.
-    wrote(self, col: int, row: int, text: string, color: u32) -> bool
+    wrote(self, col: int, row: int, text: string, color: u32, style: string = "") -> bool
         val v = self.c.ops.view()
 
         for i in 1..<v.len
             if v[i - 1] == s"ink #${color}" && v[i].starts_with(s"text ${X + col * 8},${Y + row * 16} ") &&
-               v[i].ends_with(s"'${text}'") then return true
+               v[i].ends_with(s"'${text}'${style}") then return true
 
         false
     end wrote
@@ -216,9 +216,122 @@ weights()
     val b = bench()
 
     b.out("\x1b[1;34ma\x1b[0;2;38;2;200;100;0;48;2;0;0;100mb\x1b[0;8mc")
-    assert(b.wrote(0, 0, "a", 0x8CC8FF), b.dump())
+    assert(b.wrote(0, 0, "a", 0x8CC8FF, " bold"), b.dump())
     assert(b.wrote(1, 0, "b", 0x643232), b.dump())
     assert(b.texts() == 2, b.dump())
+
+@test("bold and italic are drawn in their own faces, and end a run")
+faces()
+    val b = bench()
+
+    b.out("ab\x1b[1mcd\x1b[3mef\x1b[22mg")
+    assert(b.drew(s"text ${X},${Y} 16x16 'ab'"), b.dump())
+    assert(b.drew(s"text ${X + 16},${Y} 16x16 'cd' bold"), b.dump())
+    assert(b.drew(s"text ${X + 32},${Y} 16x16 'ef' bold italic"), b.dump())
+    assert(b.drew(s"text ${X + 48},${Y} 8x16 'g' italic"), b.dump())
+    assert(b.texts() == 4, b.dump())
+
+@test("a wide, a combined and a bold blank cell take their style or none")
+faces_alone()
+    val b = bench()
+
+    b.out("\x1b[1m漢e\u{301} \x1b[0;3m  x")
+    assert(b.drew(s"text ${X},${Y} 16x16 '漢' bold"), b.dump())
+    assert(b.drew(s"text ${X + 16},${Y} 8x16 'e\u{301}' bold"), b.dump())
+    assert(b.drew(s"text ${X + 48},${Y} 8x16 'x' italic"), b.dump())
+    assert(b.texts() == 3, b.dump())
+
+@test("the character under a block cursor is drawn in its cell's face")
+faces_under_cursor()
+    val b = focused()
+
+    b.out("\x1b[1;3mA\r")
+    assert(b.wrote(0, 0, "A", DARK_GROUND, " bold italic"), b.dump())
+
+@test("a style around the view does not reach the cells")
+faces_around()
+    val b = bench()
+
+    b.view.feed("ab".bytes)
+
+    val v: &View = b.view
+
+    b.c.ops.clear()
+    render(v.bold(), &b.c, Rect(X, Y, b.w, b.h))
+    assert(b.drew(s"text ${X},${Y} 16x16 'ab'"), b.dump())
+
+// A recorder whose bold face is off the regular one's grid by an eighth, and which counts how often a
+// style's grid is measured.
+private struct Uneven
+    to: Recorder
+    measured: Buf[string]
+
+impl Canvas for Uneven
+    fill(*self, r: Rect, color: u32, radius: int) = self.to.fill(r, color, radius)
+
+    stroke(*self, r: Rect, color: u32, width: int, radius: int, dash: int) =
+        self.to.stroke(r, color, width, radius, dash)
+
+    text(*self, r: Rect, t: string) = self.to.text(r, t)
+    clip(*self, r: Rect) = self.to.clip(r)
+    unclip(*self) = self.to.unclip()
+    ink(*self, color: u32) = self.to.ink(color)
+    unink(*self) = self.to.unink()
+    hovered(*self, r: Rect) -> bool = false
+    pressed(*self, r: Rect) -> bool = false
+
+    text_size(*self, s: string) -> Size
+        val cut = self.to.font_style()
+
+        if s.len >= 1024 && (cut.bold || cut.italic) then self.measured.push(if cut.bold then "bold" else "italic")
+
+        Size(int(s.len) * (if cut.bold then 9 else 8), 16)
+
+    hit(*self, r: Rect, f: &Fn() -> unit) = ()
+    raise_above(*self, v: &View, at: Rect) = ()
+    take_overlays(*self) -> Buf[Overlay] = buf()
+
+    override font_style(*self) -> FontStyle = self.to.font_style()
+    override push_font_style(*self, s: FontStyle) = self.to.push_font_style(s)
+    override pop_font_style(*self) = self.to.pop_font_style()
+
+@test("a face off the grid has its cells drawn one at a time, each in its column")
+faces_off_grid()
+    val b = bench()
+    var c = Uneven(recorder(), buf())
+
+    b.view.feed("\x1b[1mab\x1b[0;3mcd".bytes)
+    b.view.paint(&c, Rect(0, 0, 90, 32))
+
+    val d = c.to.dump()
+
+    assert(d.contains("text 0,0 8x16 'a' bold") && d.contains("text 8,0 8x16 'b' bold"), d)
+    assert(d.contains("text 16,0 16x16 'cd' italic"), d)
+
+@test("the columns are the regular face's, whatever style is around the view")
+grid_is_regular()
+    val b = bench()
+    var c = Uneven(recorder(), buf())
+    val v: &View = b.view
+
+    // Bold here is 9 points a character, which would be 8 columns where the cells have 10.
+    render(v.bold(), &c, Rect(0, 0, 90, 32))
+    same(b.heard(), "size 2x10;")
+
+    c.to.push_font_style(FontStyle(true, false))
+
+    val size = v.measure(&c, Size(500, 500))
+
+    assert(size.w == 90, s"${size.w}")
+
+@test("a style's grid is measured once a frame, however many cells are in it")
+faces_measured_once()
+    val b = bench()
+    var c = Uneven(recorder(), buf())
+
+    b.view.feed("\x1b[1mabc\r\ndef\x1b[0;3mgh\r\nij".bytes)
+    b.view.paint(&c, Rect(0, 0, 90, 80))
+    assert(c.measured.len() == 2, s"${c.measured.len()}")
 
 @test("underline, double, strike and overline are each at their own height, in the colour asked for")
 lines()
@@ -448,6 +561,58 @@ focus_reports()
     b.paint()
     same(b.took(), "")
 
+@test("the window losing the keyboard hollows the cursor and is reported, and regaining it likewise")
+window_focus()
+    val b = focused()
+    val solid = s"fill ${X},${Y} 8x16 #${DARK_INK}"
+
+    b.out("\x1b[?1004h")
+    b.c.board.active = false
+    b.paint()
+    b.paint()
+    same(b.took(), "^[[O")
+    assert(b.drew(s"stroke ${X},${Y} 8x16 #${DARK_INK} w1") && !b.drew(solid), b.dump())
+
+    // The view keeps its own focus, so it is still typed into.
+    b.key(typed("a"))
+    same(b.took(), "a")
+
+    b.c.board.active = true
+    b.paint()
+    b.paint()
+    same(b.took(), "^[[I")
+    assert(b.drew(solid), b.dump())
+
+@test("a view without the keyboard hears nothing of the window's focus, nor gains it with the window")
+window_focus_elsewhere()
+    val b = bench()
+
+    b.out("\x1b[?1004h")
+    b.c.board.active = false
+    b.paint()
+    b.c.board.active = true
+    b.paint()
+    same(b.took(), "")
+
+    // Given the keyboard in a window that does not have it, the program is told when the window does.
+    b.c.board.active = false
+    b.c.take_focus(7)
+    b.paint()
+    same(b.took(), "")
+    b.c.board.active = true
+    b.paint()
+    same(b.took(), "^[[I")
+
+@test("Meta with Shift is the capital, and Ctrl chords are unmoved by Shift")
+meta_shift()
+    val b = focused()
+
+    b.key(press(Key.Typed("b"), alt = true, shift = true))
+    b.key(press(Key.Typed("b"), alt = true))
+    b.key(press(Key.Typed("."), alt = true))
+    b.key(press(Key.Typed("b"), ctrl = true, alt = true, shift = true))
+    same(b.took(), "^[B^[b^[.^[\x02")
+
 @test("what the program asked is answered")
 replies()
     val b = bench()
@@ -549,6 +714,37 @@ select_lines()
     same(b.view.selected(), "b\ncd\n0123456789xyz\nend")
     assert(b.filled(1, 0, 9, SELECTION) && b.filled(0, 1, 10, SELECTION) && b.filled(0, 4, 3, SELECTION),
            b.dump())
+
+@test("a line inserted after a wrapped row ends its line, for copying and for a triple-click")
+wrap_broken()
+    val b = bench()
+
+    b.out("0123456789abc\x1b[2;1H\x1b[L")
+    b.drag(0.1, 0.5, 2.9, 2.5)
+    same(b.view.selected(), "0123456789\n\nabc")
+    b.click(1.5, 0.5, 3)
+    same(b.view.selected(), "0123456789")
+
+@test("the alternate screen's top row does not go on from the primary's scrollback")
+wrap_alternate()
+    val b = bench()
+
+    b.out("http://a.bcd\r\n2\r\n3\r\n4\r\n5")
+    b.out("\x1b[?1049h\x1b[Hzzz")
+    b.click(1.5, 0.5)
+    same(b.heard(), "")
+    b.click(1.5, 0.5, 3)
+    same(b.view.selected(), "zzz")
+    b.click(1.5, 0.5, 2)
+    same(b.view.selected(), "zzz")
+
+@test("rows wrapped on the alternate screen are one line there")
+wrap_on_alternate()
+    val b = bench()
+
+    b.out("\x1b[?1049h\x1b[H0123456789abc")
+    b.click(1.5, 1.5, 3)
+    same(b.view.selected(), "0123456789abc")
 
 @test("a wide character is selected whole, and the column one did not fit in is not text")
 select_wide()
@@ -672,6 +868,62 @@ wheel_elsewhere()
     b.c.spin(0.0, 16.0)
     b.paint()
     same(b.took(), "^[[<64;2;2M")
+
+@test("with the setting off the wheel is arrows on the alternate screen only for a program that asked")
+wheel_without_arrows()
+    val b = bench(rows = 3)
+
+    b.view.wheel_sends_arrows = false
+    b.hover(1.5, 1.5)
+    b.out("1\r\n2\r\n3\r\n4\r\n5\x1b[?1049h")
+    b.c.spin(0.0, 32.0)
+    b.paint()
+    same(b.took(), "")
+    assert(b.view.term.view_offset == 0, "nor into the other screen's history")
+
+    b.out("\x1b[?1007h")
+    b.c.spin(0.0, 16.0)
+    b.paint()
+    same(b.took(), "^[[A")
+
+    b.out("\x1b[?1007l")
+    b.c.spin(0.0, 16.0)
+    b.paint()
+    same(b.took(), "")
+
+    // Mode 1007 is of the alternate screen: the primary one still scrolls back.
+    b.out("\x1b[?1049l\x1b[?1007h")
+    b.c.spin(0.0, 16.0)
+    b.paint()
+    same(b.took(), "")
+    assert(b.view.term.view_offset == 1, "scrolled")
+
+@test("Alt is asked for as Meta only with the setting on, and only with the keyboard")
+meta_asked()
+    val b = focused()
+
+    assert(!b.c.board.metas(), "off by default")
+
+    b.view.option_as_meta = true
+    b.paint()
+    b.paint()
+    assert(b.c.board.metas(), "asked")
+
+    b.c.board.active = false
+    b.paint()
+    b.paint()
+    assert(b.c.board.metas(), "the window's focus is not the view's")
+
+    b.view.option_as_meta = false
+    b.paint()
+    b.paint()
+    assert(!b.c.board.metas(), "turned off")
+
+    b.view.option_as_meta = true
+    b.c.take_focus(8)
+    b.paint()
+    b.paint()
+    assert(!b.c.board.metas(), "another view has the keyboard")
 
 @test("typing and pasting return to the newest line; output does not")
 typing_returns()

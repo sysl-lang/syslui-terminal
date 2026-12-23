@@ -36,7 +36,13 @@ advance, each rounded once.
 one colour. A wide character, one with combining marks, and one whose own advance is not a cell's are
 drawn alone, so none can push what follows off the grid. syslUI paints a whole frame every time, so
 what is saved is the laying out: a row's runs are kept until its cells change, and follow it as it
-scrolls.
+scrolls. A run is of one style too. Whether a style's face is on the regular one's grid is asked once
+a frame, and only when a cell of it is laid out; one that is not has no runs.
+
+**Nothing blinks.** A blinking cell or cursor would need a frame drawn on a clock in a view that is
+otherwise still; both are drawn steady.
+
+**Rows are one line where `vterm` says so** (`Terminal.continues`), for copying, words and links.
 
 **A row's storage is its name.** Line numbers change under a full scrollback, but a row keeps its
 storage from the screen to the end of the scrollback, so an end of a selection holds the row. When
@@ -52,6 +58,9 @@ character in it is one an address is written in.
 
 ## Limits
 
-- Hovering looks for addresses in the whole logical line under the pointer on every frame. A line of
-  megabytes makes that slow.
-- A wheel turn on the alternate screen is always arrow keys: `vterm` does not keep xterm's mode 1007.
+- Hovering looks for addresses around the pointer on every frame.
+- A Meta chord with Shift on a punctuation key is named by the unshifted key.
+
+**The wheel on the alternate screen** sends arrows where the view's `wheel_sends_arrows` or the
+program's mode 1007 says so. The setting is on by default, unlike the mode in `vterm` and xterm,
+because most Mac terminals do it and a person in `less` expects the wheel to scroll.

@@ -1,6 +1,6 @@
 module sh.sysl.ui_terminal
 
-import sh.sysl.ui.{Canvas, Cursor, Key, Modifiers, PointerButton, Rect, Size, View}
+import sh.sysl.ui.{Canvas, Cursor, Key, Modifiers, PointerButton, Rect, Size, View, font_style}
 import sh.sysl.vterm
 import sh.sysl.vterm.{LinkSpan, Terminal, mod_alt, mod_ctrl, mod_shift}
 import sysl.buf.{Buf, buf}
@@ -41,6 +41,17 @@ struct TerminalView
 
     /** The keyboard is routed by this, as a field's is. */
     id: int
+
+    /** Whether Alt -- Option on a Mac -- is a Meta key while the view has the keyboard: Meta+b sends
+     * ESC and `b`. Off by default, so that Option composes accents as it does everywhere else.
+     */
+    option_as_meta: bool
+
+    /** Whether the wheel sends cursor up and down keys on the alternate screen, which has no
+     * scrollback, so that a pager that never asked for the mouse scrolls. On by default, as in most
+     * Mac terminals. Off, it does so only for a program that asked with mode 1007, as in xterm.
+     */
+    wheel_sends_arrows: bool
 
     private on_input: &Fn([]const u8) -> unit
     private on_resize: &Fn(int, int) -> unit
@@ -181,8 +192,14 @@ struct TerminalView
 
         val out: Buf[u8] = buf()
 
+        // **A chord names its letter in lower case whatever Shift says**, and Meta+B is not Meta+b.
+        val capital = mods & (mod_alt | mod_ctrl) == mod_alt && shift
+
         for ch in t.chars
-            out.extend(self.term.encode_char(u32(ch), mods & ~mod_shift).view())
+            val cp = u32(ch)
+            val cp = if capital && cp >= 0x61 && cp <= 0x7A then cp - 0x20 else cp
+
+            out.extend(self.term.encode_char(cp, mods & ~mod_shift).view())
 
         self.typed(out)
     end text
@@ -272,7 +289,7 @@ struct TerminalView
         if s.id >> 63 != 0
             var a = s.row
 
-            while a > 0 && t.visible_row(a - 1).wrapped && touches(t, a - 1, s.id)
+            while a > 0 && t.continues(t.view_line(a - 1)) && touches(t, a - 1, s.id)
                 a -= 1
 
             while a < t.rows
@@ -283,7 +300,7 @@ struct TerminalView
                         out.push(l)
                         any = true
 
-                if !any || !t.visible_row(a).wrapped then break
+                if !any || !t.continues(t.view_line(a)) then break
 
                 a += 1
 
@@ -502,8 +519,9 @@ struct TerminalView
     // ## Scrolling
 
     // **A turn of the wheel goes to the program that asked for the mouse, moves through the scrollback
-    // where there is one, and is arrow keys on the alternate screen**, which has none -- so a pager
-    // that never heard of a mouse still scrolls.
+    // where there is one, and on the alternate screen, which has none, is arrow keys** where
+    // `wheel_sends_arrows` or the program's mode 1007 says so -- so a pager that never heard of a
+    // mouse still scrolls -- and otherwise nothing.
     private wheel(*self, c: *Canvas, r: Rect)
         val (_, dy) = c.wheel(r)
 
@@ -525,6 +543,8 @@ struct TerminalView
             for _ in 0..<n
                 self.report(vterm.MouseKind.Press, b, px, py, mods)
         elif self.term.on_alt
+            if !self.wheel_sends_arrows && !self.term.modes.alternate_scroll then return
+
             val key = if lines > 0 then vterm.Key.Up else vterm.Key.Down
 
             for _ in 0..<n
@@ -578,7 +598,10 @@ struct TerminalView
 
     // ## A frame
 
+    // **The grid is the regular face's, whatever style is around the view**: each cell says its own.
     private frame(&self, c: *Canvas, r: Rect)
+        c.push_font_style(font_style())
+
         val m = c.text_size(self.rule)
 
         self.advance = if m.w < RULE_LEN then 1.0 else real(m.w) / real(RULE_LEN)
@@ -591,11 +614,17 @@ struct TerminalView
 
         val mine = c.focus() == self.id
 
-        self.tell_focus(mine)
+        // **Which view is typed into is kept while the person is in another window**, so the program
+        // and the cursor go by both.
+        val heard = mine && c.window_focused()
+
+        self.tell_focus(heard)
 
         if mine
             // The keyboard may go while the view is not being painted, and the program is told then.
             c.watch_focus(self.id, () -> self.tell_focus(false))
+
+            if self.option_as_meta then c.meta_keys(self.id)
 
             for p in c.keys()
                 self.press(p)
@@ -603,8 +632,9 @@ struct TerminalView
         self.slide(c, r)
         self.pointer(c)
         self.wheel(c, r)
-        self.draw(c, r, mine)
+        self.draw(c, r, heard)
         c.hit(r, () -> ())
+        c.pop_font_style()
     end frame
 
     private draw(*self, c: *Canvas, r: Rect, mine: bool)
@@ -644,6 +674,7 @@ struct TerminalView
         val old = if look == self.look then self.laid else buf()
         val now: Buf[Laid] = buf()
         var k = 0usize
+        var known = faces(self.rule)
 
         for i in 0..<t.rows
             val r = t.visible_row(i)
@@ -654,9 +685,9 @@ struct TerminalView
 
             if j < old.len()
                 k = j + 1
-                now.push(if stands(old[j], t, r.cells) then old[j] else lay(c, t, r, look))
+                now.push(if stands(old[j], t, r.cells) then old[j] else lay(c, t, r, look, &known))
             else
-                now.push(lay(c, t, r, look))
+                now.push(lay(c, t, r, look, &known))
 
         self.look = look
         self.laid = now
@@ -687,9 +718,11 @@ struct TerminalView
             None -> ()
 
         for p in l.pieces
+            c.push_font_style(p.style)
             c.ink(p.color)
             c.text(Rect(self.x_of(p.col), y, self.x_of(p.col + p.width) - self.x_of(p.col), h), p.text)
             c.unink()
+            c.pop_font_style()
 
         for b in l.bars
             b.mark match
@@ -729,9 +762,11 @@ struct TerminalView
             c.fill(box, color)
 
             if cell.cp != 0 && cell.cp != 0x20 && cell.pen.flags & vterm.hidden == 0
+                c.push_font_style(style_of(cell.pen.flags))
                 c.ink(self.look.base)
                 c.text(box, t.cell_text(cell))
                 c.unink()
+                c.pop_font_style()
     end caret
 end TerminalView
 
@@ -739,7 +774,12 @@ impl View for TerminalView
     // What the terminal's own size takes, and never more than there is: a view that is flexed or
     // framed is given its rectangle whatever this says.
     measure(&self, c: *Canvas, avail: Size) -> Size
+        c.push_font_style(font_style())
+
         val m = c.text_size(self.rule)
+
+        c.pop_font_style()
+
         val w = int(real(m.w) / real(RULE_LEN) * real(self.term.cols) + 0.999) + BAR
         val h = m.h * self.term.rows
 
@@ -780,7 +820,7 @@ terminal_view(term: &Terminal, id: int, on_input: &Fn([]const u8) -> unit,
     schemes.push("https")
     schemes.push("mailto")
 
-    TerminalView(term, id, on_input, on_resize, on_open, on_hover, on_copy, on_paste, dark,
+    TerminalView(term, id, false, true, on_input, on_resize, on_open, on_hover, on_copy, on_paste, dark,
                  light_palette(), schemes, 0, 0, false, from_utf8_unchecked(rule.view()), Rect(0, 0, 0, 0), 8.0, 16,
                  Look(0, 0, dark, false), buf(), false, nowhere, nowhere, nowhere, nowhere, Unit.Letter,
                  false, false, 0, 0, "", [false, false, false], -1, -1, false, 0, 0, buf(), "")

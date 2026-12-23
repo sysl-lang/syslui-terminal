@@ -19,8 +19,8 @@ package {
 }
 
 dependencies {
-  syslui { git = "github.com/sysl-lang/syslui", version = "0.2.11" }
-  vterm  { git = "github.com/sysl-lang/vterm",  version = "0.1.0" }
+  syslui { git = "github.com/sysl-lang/syslui", version = "0.2.12" }
+  vterm  { git = "github.com/sysl-lang/vterm",  version = "0.1.1" }
 }
 
 // **`posix` arrives with syslUI**, whose PlutoVG backend can read a font file. The view itself opens

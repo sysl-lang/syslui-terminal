@@ -1,8 +1,8 @@
 module sh.sysl.ui_terminal
 
-import sh.sysl.ui.{Canvas}
-import sh.sysl.vterm.{Cell, Row, Terminal, curly_underline, double_underline, hidden, overline, strike,
-                      underline}
+import sh.sysl.ui.{Canvas, FontStyle, font_style}
+import sh.sysl.vterm.{Cell, Row, Terminal, bold, curly_underline, double_underline, hidden, italic, overline,
+                      strike, underline}
 import sysl.buf.{Buf, buf}
 import sysl.text.from_utf8_unchecked
 
@@ -19,6 +19,7 @@ private[ui_terminal] struct Piece
     width: int
     text: string
     color: u32
+    style: FontStyle
 
 private[ui_terminal] enum Mark
     Ground
@@ -68,13 +69,53 @@ private[ui_terminal] stands(l: Laid, t: &Terminal, cells: Buf[Cell]) -> bool
     l.marks == marks_on(t, cells)
 end stands
 
-// Whether a character takes exactly one cell in the face being drawn with, so that it can share a
-// run. **A character the face lacks comes from another one, whose advance is its own**; drawn by
-// itself it cannot push what follows it off the grid.
-private regular(c: *Canvas, cp: u32, s: string) -> bool =
-    if cp < 0x7F then true else c.text_size(s).w == c.text_size("M").w
+// The style a cell's attributes ask for.
+private[ui_terminal] style_of(flags: u16) -> FontStyle = font_style(flags & bold != 0, flags & italic != 0)
 
-private[ui_terminal] lay(c: *Canvas, t: &Terminal, r: Row, look: Look) -> Laid
+// Which styles' faces are on the regular one's grid, each asked once a frame and only if a cell of
+// that style is laid out. `rule` is long enough to tell two advances apart to a thousandth of a
+// point. **It is asked with the regular style in force**, which is what the grid is measured in.
+private[ui_terminal] struct Faces
+    rule: string
+    known: [4]bool
+    fits: [4]bool
+
+    on_grid(*self, c: *Canvas, style: FontStyle) -> bool
+        if style == font_style() then return true
+
+        val i = (if style.bold then 1usize else 0usize) + (if style.italic then 2usize else 0usize)
+
+        if !self.known[i]
+            val grid = c.text_size(self.rule).w
+
+            c.push_font_style(style)
+            self.fits[i] = c.text_size(self.rule).w == grid
+            self.known[i] = true
+            c.pop_font_style()
+
+        self.fits[i]
+    end on_grid
+end Faces
+
+private[ui_terminal] faces(rule: string) -> Faces = Faces(rule, [false; 4], [false; 4])
+
+// Whether a character takes exactly one cell in the face it is drawn in, so that it can share a
+// run. **A character the face lacks comes from another one, whose advance is its own**, and a style
+// whose face is off the grid has no run at all; drawn by itself a character cannot push what follows
+// it off the grid.
+private regular(c: *Canvas, faces: *Faces, cp: u32, s: string, style: FontStyle) -> bool
+    if !faces.on_grid(c, style) then return false
+    if cp < 0x7F then return true
+
+    c.push_font_style(style)
+
+    val fits = c.text_size(s).w == c.text_size("M").w
+
+    c.pop_font_style()
+    fits
+end regular
+
+private[ui_terminal] lay(c: *Canvas, t: &Terminal, r: Row, look: Look, faces: *Faces) -> Laid
     val bars: Buf[Bar] = buf()
     val pieces: Buf[Piece] = buf()
     val was: Buf[Cell] = buf()
@@ -87,6 +128,7 @@ private[ui_terminal] lay(c: *Canvas, t: &Terminal, r: Row, look: Look) -> Laid
     var from = 0
     var to = 0
     var color = 0u32
+    var style = font_style()
 
     for x in 0..<n
         val cell = r.cells[usize(x)]
@@ -116,25 +158,27 @@ private[ui_terminal] lay(c: *Canvas, t: &Terminal, r: Row, look: Look) -> Laid
             continue
 
         val s = t.cell_text(cell)
-        val alone = w == 2 || cell.extra > 0 || !regular(c, cell.cp, s)
+        val cut = style_of(f)
+        val alone = w == 2 || cell.extra > 0 || !regular(c, faces, cell.cp, s, cut)
 
-        if text.len() > 0 && (alone || fg != color)
-            pieces.push(Piece(from, to - from, joined(text, solid), color))
+        if text.len() > 0 && (alone || fg != color || cut != style)
+            pieces.push(Piece(from, to - from, joined(text, solid), color, style))
             text = buf()
 
         if alone
-            pieces.push(Piece(x, w, s, fg))
+            pieces.push(Piece(x, w, s, fg, cut))
             continue
 
         if text.len() == 0
             from = x
             color = fg
+            style = cut
 
         text.push(s)
         solid = text.len()
         to = x + 1
 
-    if text.len() > 0 then pieces.push(Piece(from, to - from, joined(text, solid), color))
+    if text.len() > 0 then pieces.push(Piece(from, to - from, joined(text, solid), color, style))
 
     Laid(r.cells, was, marks_on(t, r.cells), bars, pieces)
 end lay

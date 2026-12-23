@@ -52,9 +52,6 @@ private[ui_terminal] found(t: &Terminal, p: Pin) -> Option[Spot]
     None
 end found
 
-// Whether line `a` runs on from the one above it.
-private continues(t: &Terminal, a: int) -> bool = a > oldest(t) && t.line(a - 1).wrapped
-
 // What a double-click takes for one word. **A path, an address with a port left off and a flag are
 // each one**, because those are what is double-clicked in a terminal.
 private wordy(cp: u32) -> bool
@@ -84,14 +81,14 @@ end kind
 // The cell before `s`, on the line above where the text wrapped, or `None` at the start of a line.
 private previous(t: &Terminal, s: Spot) -> Option[Spot]
     if s.col > 0 then return Some(Spot(s.line, s.col - 1))
-    if continues(t, s.line) then return Some(Spot(s.line - 1, t.cols - 1))
+    if t.continues(s.line - 1) then return Some(Spot(s.line - 1, t.cols - 1))
 
     None
 end previous
 
 private following(t: &Terminal, s: Spot) -> Option[Spot]
     if s.col + 1 < t.cols then return Some(Spot(s.line, s.col + 1))
-    if s.line + 1 < t.line_count() && t.line(s.line).wrapped then return Some(Spot(s.line + 1, 0))
+    if t.continues(s.line) then return Some(Spot(s.line + 1, 0))
 
     None
 end following
@@ -126,10 +123,10 @@ private[ui_terminal] line_at(t: &Terminal, a: int) -> (Spot, Spot)
     var first = a
     var last = a
 
-    while continues(t, first)
+    while t.continues(first - 1)
         first -= 1
 
-    while last + 1 < t.line_count() && t.line(last).wrapped
+    while t.continues(last)
         last += 1
 
     (Spot(first, 0), Spot(last, t.cols))
@@ -157,6 +154,7 @@ private[ui_terminal] text_between(t: &Terminal, a: Spot, b: Spot) -> string
         val lo = if line == a.line then a.col else 0
         val hi = if line == b.line then b.col else t.cols
         val begun = out.len()
+        val joins = t.continues(line)
         var solid = begun
 
         for x in lo..<hi
@@ -169,10 +167,10 @@ private[ui_terminal] text_between(t: &Terminal, a: Spot, b: Spot) -> string
 
             // On a wrapped row a blank that was written is text, and one that was not is the column a
             // wide character did not fit in.
-            if c.cp != 0 && (c.cp != 0x20 || r.wrapped) then solid = out.len()
+            if c.cp != 0 && (c.cp != 0x20 || joins) then solid = out.len()
 
         if hi >= t.cols then out.truncate(solid)
-        if line < b.line && !r.wrapped then out.push(0x0A)
+        if line < b.line && !joins then out.push(0x0A)
 
     from_utf8_unchecked(out.view())
 end text_between

@@ -11,7 +11,8 @@ dependencies {
 ```
 
 The module is `sh.sysl.ui_terminal`. A program naming this package gets syslUI and vterm with it. It
-needs sysl 0.23.0.
+needs sysl 0.23.0, and in a `syslui-sdl` window syslui-sdl 0.2.42 or later, which delivers Ctrl
+chords, Meta and the window's focus.
 
 ## With a program running in it
 
@@ -63,12 +64,20 @@ view.feed(output)
 | `set_palettes(dark, light)` | the sixteen base colours for a dark theme and a light one |
 | `allow_scheme(name)` | makes links of another scheme clickable |
 
+| setting | default | |
+|---|---|---|
+| `view.option_as_meta` | `false` | Alt, Option on a Mac, is a Meta key: Meta+b sends ESC and `b`. Off, Option composes accents |
+| `view.wheel_sends_arrows` | `true` | the wheel sends cursor keys on the alternate screen. Off, only for a program that asked with mode 1007 |
+
 ## What it does
 
-- **Drawing.** 16, 256 and true colour, faint, inverse, hidden, underline (single and double, in a
-  colour of its own), strike and overline; wide and combining characters; the cursor as a block, an
-  underline or a bar, hollow without the keyboard. The default colours are the theme's `ink` and
-  `ground`.
+- **Drawing.** 16, 256 and true colour, bold, italic, faint, inverse, hidden, underline (single and
+  double, in a colour of its own), strike and overline; wide and combining characters; the cursor as
+  a block, an underline or a bar, hollow when the view or its window does not have the keyboard. The
+  default colours are the theme's `ink` and `ground`. Bold also brightens the eight base colours, as
+  xterm does. The faces are the canvas's; a face that is not on the regular one's grid has its
+  characters placed one at a time.
+- **Nothing blinks.** Blinking text and a blinking cursor are drawn steady.
 - **Links.** What a program marked with OSC 8, and `http://` and `https://` addresses in its output,
   wrapped ones whole. The pointer underlines every piece. A click opens; where the program takes the
   mouse, a click with the shortcut key (⌘ on a Mac, Ctrl elsewhere) does.
@@ -78,17 +87,17 @@ view.feed(output)
   Shift-PageUp and Shift-PageDown go through the scrollback, and typing returns to the newest line.
 - **The mouse** goes to a program that asked for it; Shift takes it back. The wheel scrolls back
   through the output, and is arrow keys on the alternate screen.
+- **Focus.** A program that asked (mode 1004) is told when the view gains or loses the keyboard,
+  whether to another view or because the window lost it.
 
 **A link's text need not say where it goes.** `on_open` and `on_hover` are given the real address, and
 only `http`, `https` and `mailto` are links until `allow_scheme` says otherwise.
 
 ## Not yet
 
-- **Bold and italic faces.** syslUI draws one weight of one face. Bold brightens the eight base
-  colours, as xterm does; italic is not shown.
-- **Blinking.** Blinking text and a blinking cursor are steady. A curly underline is a straight one.
-- **Ctrl and a letter in a `syslui-sdl` window on a Mac.** Its frame loop does not yet deliver those
-  keys to a view.
+- **A curly underline** is a straight one.
+- **Meta and Shift with a punctuation key** sends the key's unshifted character: a chord arrives
+  named by the key, and what Shift makes of `.` is the keyboard layout's to say. Letters are right.
 
 `docs/design.md` says how it is put together.
 

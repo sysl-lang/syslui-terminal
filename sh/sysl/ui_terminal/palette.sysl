@@ -71,9 +71,9 @@ private resolved(c: Color, other: u32, p: Palette, bright: bool) -> u32 = c matc
 
 // The colours a pen's cells are drawn in, foreground then background.
 //
-// **Bold takes the bright half of the base eight**, as xterm does. syslUI draws one weight of one
-// face, so for now it is all that shows it. **Faint is mixed with what is behind it**, last, so that
-// it is fainter whichever way round the two are.
+// **Bold takes the bright half of the base eight**, as xterm does, as well as being drawn in the
+// bold face. **Faint is mixed with what is behind it**, last, so that it is fainter whichever way
+// round the two are.
 private[ui_terminal] pen_colors(p: Pen, look: Look) -> (u32, u32)
     val f = resolved(p.fg, look.ink, look.palette, p.flags & bold != 0)
     val b = resolved(p.bg, look.ground, look.palette, false)
