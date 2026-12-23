@@ -87,7 +87,7 @@ only `http`, `https` and `mailto` are links until `allow_scheme` says otherwise.
 - **Bold and italic faces.** syslUI draws one weight of one face. Bold brightens the eight base
   colours, as xterm does; italic is not shown.
 - **Blinking.** Blinking text and a blinking cursor are steady. A curly underline is a straight one.
-- **Ctrl and a letter on a Mac under `syslui-sdl` 's frame loop**, which does not yet deliver those
+- **Ctrl and a letter in a `syslui-sdl` window on a Mac.** Its frame loop does not yet deliver those
   keys to a view.
 
 `docs/design.md` says how it is put together.
