@@ -1,7 +1,7 @@
 module sh.sysl.ui_terminal
 
 import sh.sysl.ui.{Canvas, FontStyle, font_style}
-import sh.sysl.vterm.{Cell, Row, Terminal, bold, curly_underline, double_underline, hidden, italic, overline,
+import sh.sysl.vterm.{Cell, Terminal, bold, curly_underline, double_underline, hidden, italic, overline,
                       strike, underline}
 import sysl.buf.{Buf, buf}
 import sysl.text.from_utf8_unchecked
@@ -122,7 +122,10 @@ private regular(c: *Canvas, faces: *Faces, cp: u32, s: string, style: FontStyle)
     fits
 end regular
 
-private[ui_terminal] lay(c: *Canvas, t: &Terminal, r: Row, look: Look, faces: *Faces) -> Laid
+// Line `a`, as `Terminal.line` numbers them, laid out. A character in several cells is one piece
+// over all of them, in its first cell's pen.
+private[ui_terminal] lay(c: *Canvas, t: &Terminal, a: int, look: Look, faces: *Faces) -> Laid
+    val r = t.line(a)
     val bars: Buf[Bar] = buf()
     val pieces: Buf[Piece] = buf()
     val was: Buf[Cell] = buf()
@@ -137,15 +140,22 @@ private[ui_terminal] lay(c: *Canvas, t: &Terminal, r: Row, look: Look, faces: *F
     var color = 0u32
     var style = font_style()
 
+    // The column past the last character laid out.
+    var past = 0
+
     for x in 0..<n
         val cell = r.cells[usize(x)]
 
         was.push(cell)
 
-        // A wide character's second half belongs to its first.
-        if cell.width == 0 then continue
+        // A wide character's second half belongs to its first, and a part to its character.
+        if cell.width == 0 || x < past then continue
 
-        val w = if cell.width == 2 then 2 else 1
+        val own = if cell.width == 2 then 2 else 1
+        val (_, w) = around(t, a, x)
+        val parts = w > own
+
+        past = x + w
         val (fg, bg) = pen_colors(cell.pen, look)
         val f = cell.pen.flags
 
@@ -160,13 +170,15 @@ private[ui_terminal] lay(c: *Canvas, t: &Terminal, r: Row, look: Look, faces: *F
             if f & strike != 0 then extend(bars, x, w, fg, Mark.Strike)
             if f & overline != 0 then extend(bars, x, w, fg, Mark.Over)
 
-        if cell.cp == 0 || cell.cp == 0x20 && cell.extra == 0 || f & hidden != 0
-            if text.len() > 0 then text.push(if w == 2 then "  " else " ")
+        if cell.cp == 0 || cell.cp == 0x20 && cell.extra == 0 && !parts || f & hidden != 0
+            for _ in 0..<(if text.len() > 0 then w else 0)
+                text.push(" ")
+
             continue
 
-        val s = t.cell_text(cell)
+        val s = if parts then t.cluster_at(a, x).text else t.cell_text(cell)
         val cut = style_of(f)
-        val alone = w == 2 || cell.extra > 0 || separator(cell.cp) || !regular(c, faces, cell.cp, s, cut)
+        val alone = w > 1 || cell.extra > 0 || separator(cell.cp) || !regular(c, faces, cell.cp, s, cut)
 
         if text.len() > 0 && (alone || fg != color || cut != style)
             pieces.push(Piece(from, to - from, joined(text, solid), color, style, false))

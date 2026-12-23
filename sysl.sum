@@ -1,3 +1,4 @@
 github.com/sysl-lang/plutovg v0.2.9 sha256:5648effc5414da4c8a4aae23de151b44b17a84f27faf3538a2614b4359962b2a
 github.com/sysl-lang/syslui v0.2.12 sha256:db9ef4350688458848d76382eda965d4c791e6ab3bdeddb8782f13febd31647e
 github.com/sysl-lang/vterm v0.1.2 sha256:e811f72ac634d1035518d89668cc55af260b9aca6c926d3e9e9e47fc25fe4507
+github.com/sysl-lang/vterm v0.1.3 sha256:7eb8cd8d5a8ffa750a3772427adf55bc094920e7d49cb6f646b17462d1fcb668

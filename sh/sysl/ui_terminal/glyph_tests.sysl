@@ -104,7 +104,7 @@ separators_alone()
     t.feed("a\u{E0B0}b\u{E0BF}c\u{E0AF}d\u{E0C0}".bytes)
 
     var known = faces("MMMMMMMM")
-    val laid = lay(&p.c, t, t.visible_row(0), Look(INK, GROUND, dark_palette(), false), &known)
+    val laid = lay(&p.c, t, t.view_line(0),Look(INK, GROUND, dark_palette(), false), &known)
     var got = ""
 
     for piece in laid.pieces

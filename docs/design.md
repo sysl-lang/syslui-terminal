@@ -68,6 +68,20 @@ ranges there are let go.
 drawn with `text`, since fitting it would move all of it for one character from another face. The
 Powerline separators are always by themselves.
 
+**One character is one thing to the eye, whatever it is to the program.** Without mode 2027 a flag, a
+joined emoji or a skin tone is in several cells, and `vterm`'s `cluster_at` puts them together: it is
+drawn once, centred over all the columns the program counted, in its first cell's pen, background and
+lines included. A selection, a highlight, a double-click and a drag take it whole. Only a cell marked
+as joined is asked about, so other text costs nothing more.
+
+**The cursor covers what the program says it is on**, the cells of one part, and the character stays
+where it is drawn. A block shows the piece of the picture over it, with the ground as its ink for a
+glyph of outlines. So a line editor's cursor is where its next erase acts, and nothing moves or
+changes size as the cursor passes.
+
+**Padding is no part of the text.** The column a wide character did not fit in (`Terminal.padded`) is
+not copied and does not end a word. A wrapped row's other blanks, written or not, are copied.
+
 **A failure to send does not stop `Shell` reading.** A program that has ended refuses input while what
 it wrote last is still unread. Linux ends such a terminal's output with `EIO`, which `vterm.pty` takes
 as its end.
@@ -87,6 +101,10 @@ character in it is one an address is written in.
 
 - Hovering looks for addresses around the pointer on every frame.
 - A Meta chord with Shift on a punctuation key is named by the unshifted key.
+- A colour emoji needs a colour face among the canvas's fallbacks; without one its parts are drawn as
+  the faces have them, fitted to the character's cells.
+- A canvas does not shape text, so the parts of an Indic or other joining script that make one
+  cluster are drawn side by side at their own advances, centred over the cluster's columns.
 
 **The wheel on the alternate screen** sends arrows where the view's `wheel_sends_arrows` or the
 program's mode 1007 says so. The setting is on by default, unlike the mode in `vterm` and xterm,

@@ -147,7 +147,8 @@ struct TerminalView
     /** Selects from the cell at column `from_col` of line `from_line` up to, and not including,
      * column `to_col` of line `to_line`, lines numbered as `Terminal.line` numbers them. Either end
      * may be given first. A place outside what is kept is brought to the nearest one inside, and an
-     * end in the middle of a wide character takes the whole of it. The view is not scrolled.
+     * end inside a character -- a wide one, or one in several cells -- takes the whole of it. The
+     * view is not scrolled.
      */
     select(*self, from_line: int, from_col: int, to_line: int, to_col: int)
         val t = self.term
@@ -442,10 +443,10 @@ struct TerminalView
         if self.unit == Unit.Word then return word_at(t, Spot(line, col))
         if self.unit == Unit.Line then return line_at(t, line)
 
-        val into = x - self.x_of(col)
-        val wide = t.line(line).cells[usize(col)].width == 0
-        val edge = if real(into) * 2.0 >= self.advance then col + 1 else col
-        val s = snapped(t, Spot(line, if edge < 0 then 0 else edge), !wide)
+        // The nearer edge of the whole character under the pointer, however many cells it is in.
+        val (start, w) = around(t, line, col)
+        val into = x - self.x_of(start)
+        val s = Spot(line, if real(into) * 2.0 >= real(w) * self.advance then start + w else start)
 
         (s, s)
     end span_at
@@ -760,9 +761,9 @@ struct TerminalView
 
             if j < old.len()
                 k = j + 1
-                now.push(if stands(old[j], t, r.cells) then old[j] else lay(c, t, r, look, &known))
+                now.push(if stands(old[j], t, r.cells) then old[j] else lay(c, t, t.view_line(i), look, &known))
             else
-                now.push(lay(c, t, r, look, &known))
+                now.push(lay(c, t, t.view_line(i), look, &known))
 
         self.look = look
         self.laid = now
@@ -789,7 +790,12 @@ struct TerminalView
                     val lo = if line == a.line then a.col else 0
                     val hi = if line == b.line then b.col else self.term.cols
 
-                    if hi > lo then self.span(c, lo, hi - lo, y, h, tint)
+                    // Output since it was made may have joined a character across an end.
+                    if hi > lo
+                        val from = snapped(self.term, Spot(line, lo), true).col
+                        val to = snapped(self.term, Spot(line, hi), false).col
+
+                        self.span(c, from, to - from, y, h, tint)
             None -> ()
 
         // Over the selection, so that what was found can be told in it.
@@ -826,6 +832,9 @@ struct TerminalView
 
     // The cursor in the shape the program chose (DECSCUSR: 0 to 2 a block, 3 and 4 an underline, 5 and
     // 6 a bar), and hollow whatever its shape when the keys go elsewhere.
+    //
+    // **It covers the cells of what the program says it is on**: one part of a character that is in
+    // several, which is drawn where it always is, the piece under a block in the ground's colour.
     private caret(self, c: *Canvas, mine: bool)
         val t = self.term
         val row = t.y + t.view_offset
@@ -850,12 +859,29 @@ struct TerminalView
         else
             c.fill(box, color)
 
-            if cell.cp != 0 && cell.cp != 0x20 && cell.pen.flags & vterm.hidden == 0
-                c.push_font_style(style_of(cell.pen.flags))
+            val line = t.view_line(row)
+            val (start, across) = around(t, line, t.x)
+            val parts = across > w
+            val head = if parts then cells[usize(start)] else cell
+
+            if head.cp != 0 && (head.cp != 0x20 || parts) && head.pen.flags & vterm.hidden == 0
+                if parts then c.clip(box)
+
+                c.push_font_style(style_of(head.pen.flags))
                 c.ink(self.look.base)
-                c.text_in(box, t.cell_text(cell))
+
+                if parts
+                    val whole = Rect(self.x_of(start), y, self.x_of(start + across) - self.x_of(start),
+                                     self.pitch)
+
+                    c.text_in(whole, t.cluster_at(line, t.x).text)
+                else
+                    c.text_in(box, t.cell_text(cell))
+
                 c.unink()
                 c.pop_font_style()
+
+                if parts then c.unclip()
     end caret
 end TerminalView
 

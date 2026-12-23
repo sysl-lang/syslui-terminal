@@ -1,0 +1,294 @@
+module sh.sysl.ui_terminal
+@tests
+
+import sh.sysl.ui.{PointerButton, Recorder, Rect, recorder, render}
+import sh.sysl.vterm.{TextRange, terminal}
+import sysl.buf.{Buf, buf}
+
+// One character as a reader sees it, in cells as the program counts them: drawn once, under the
+// cursor, selected and highlighted whole; and the padding a wide character leaves, which is no part
+// of the text.
+//
+// The canvas is 8 by 16 a cell and the view is placed at (100, 40), 5 rows of 10 columns.
+
+private const INK: u32 = 0xE6E8EF
+private const GROUND: u32 = 0x22262F
+private const SELECTED: u32 = 0x2F4A73
+private const CURRENT: u32 = 0x8E6C2E
+private const RED: u32 = 0xE06C75
+
+// Without mode 2027 a flag takes two columns in two cells, and the other two four in two wide pairs.
+private const FLAG: string = "\u{1F1EB}\u{1F1F7}"
+private const ASTRONAUT: string = "\u{1F469}\u{200D}\u{1F680}"
+private const TONED: string = "\u{1F44D}\u{1F3FD}"
+
+private const MODE: string = "\x1b[?2027h"
+
+private struct Screen
+    view: &TerminalView
+    c: Recorder
+
+    paint(*self)
+        self.c.ops.clear()
+        render(self.view, &self.c, Rect(100, 40, 90, 80))
+
+    out(*self, s: string)
+        self.view.feed(s.bytes)
+        self.paint()
+
+    // A drag, or with `n` a click of that count, from and to columns that may be halves.
+    drag(*self, c0: real, r0: int, c1: real, r1: int, n: int = 1)
+        val (x0, y0) = (100 + int(c0 * 8.0), 40 + r0 * 16 + 8)
+        val (x1, y1) = (100 + int(c1 * 8.0), 40 + r1 * 16 + 8)
+
+        self.c.press(x0, y0, PointerButton.Primary)
+        self.c.counted(n)
+        self.paint()
+        self.c.point(x1, y1, self.c.down)
+        self.paint()
+        self.c.let_go(x1, y1, PointerButton.Primary)
+        self.paint()
+
+    click(*self, col: real, row: int, n: int) = self.drag(col, row, col, row, n)
+
+    has(self, op: string) -> bool
+        for s in self.c.ops
+            if s == op then return true
+
+        false
+    end has
+
+    // Whether it drew `text` over `width` cells from a cell.
+    wrote(self, col: int, row: int, width: int, text: string) -> bool =
+        self.has(s"text ${100 + col * 8},${40 + row * 16} ${width * 8}x16 '${text}'")
+
+    filled(self, col: int, row: int, width: int, color: u32) -> bool =
+        self.has(s"fill ${100 + col * 8},${40 + row * 16} ${width * 8}x16 #${color}")
+
+    ringed(self, col: int, width: int) -> bool =
+        self.has(s"stroke ${100 + col * 8},40 ${width * 8}x16 #${INK} w1")
+
+    dump(self) -> string = self.c.dump()
+end Screen
+
+private screen(focused: bool = false) -> &Screen
+    val s: &Screen = Screen(terminal_view(terminal(5, 10), 7, b -> ()), recorder())
+
+    s.paint()
+
+    if focused
+        s.c.take_focus(7)
+        s.paint()
+
+    s
+end screen
+
+private same(got: string, want: string) = assert(got == want, s"got '${got}', want '${want}'")
+
+private range(a: int, b: int, c: int, d: int) -> Buf[TextRange]
+    val out: Buf[TextRange] = buf()
+
+    out.push(TextRange(a, b, c, d))
+    out
+
+// ## Drawing
+
+@test("a flag in two cells is one character over both, and what follows is on its own column")
+flag_drawn()
+    val s = screen()
+
+    s.out(s"${FLAG}x")
+    assert(s.wrote(0, 0, 2, FLAG), s.dump())
+    assert(s.wrote(2, 0, 1, "x"), s.dump())
+
+@test("a joined emoji and a skin tone are one character over the four columns the program counted")
+joined_drawn()
+    val s = screen()
+
+    s.out(s"${ASTRONAUT}x\r\n${TONED}y")
+    assert(s.wrote(0, 0, 4, ASTRONAUT), s.dump())
+    assert(s.wrote(4, 0, 1, "x"), s.dump())
+    assert(s.wrote(0, 1, 4, TONED), s.dump())
+    assert(s.wrote(4, 1, 1, "y"), s.dump())
+
+@test("under mode 2027 each is one wide character, and with the mode off again the next is in four")
+mode_drawn()
+    val s = screen()
+
+    s.out(s"${MODE}${ASTRONAUT}${FLAG}\x1b[?2027lx\r\n${TONED}")
+    assert(s.wrote(0, 0, 2, ASTRONAUT), s.dump())
+    assert(s.wrote(2, 0, 2, FLAG), s.dump())
+    assert(s.wrote(4, 0, 1, "x"), s.dump())
+    assert(s.wrote(0, 1, 4, TONED), s.dump())
+
+@test("a part written over ends the character, and what is left is drawn in its own cells")
+part_written_over()
+    val s = screen()
+
+    s.out(ASTRONAUT)
+    s.out("\x1b[1;3Hab")
+    assert(s.wrote(0, 0, 2, "\u{1F469}\u{200D}"), s.dump())
+    assert(!s.wrote(0, 0, 4, ASTRONAUT), s.dump())
+
+@test("a character's background and lines are its first cell's, over all of it")
+first_pen()
+    val s = screen()
+
+    s.out("\x1b[41m\u{1F1EB}\x1b[42m\u{1F1F7}")
+    assert(s.filled(0, 0, 2, RED), s.dump())
+
+@test("a hidden character in several cells is not drawn")
+hidden_cluster()
+    val s = screen()
+
+    s.out(s"\x1b[8m${FLAG}")
+    assert(!s.dump().contains("\u{1F1EB}"), s.dump())
+
+// ## The cursor
+
+@test("the cursor on any cell of a joined character covers the cells of the part it is on")
+cursor_on_parts()
+    val s = screen()
+
+    s.out(s"${ASTRONAUT}\x1b[1;1H")
+    assert(s.ringed(0, 2), s.dump())
+    s.out("\x1b[1;2H")
+    assert(s.ringed(0, 2), s.dump())
+    s.out("\x1b[1;3H")
+    assert(s.ringed(2, 2), s.dump())
+    s.out("\x1b[1;4H")
+    assert(s.ringed(2, 2), s.dump())
+
+@test("a block cursor shows the piece of the character over it, which stays where it is drawn")
+cursor_block_on_part()
+    val s = screen(true)
+
+    s.out(s"${FLAG}\x1b[1;2H")
+    assert(s.filled(1, 0, 1, INK), s.dump())
+
+    val v = s.c.ops.view()
+    var at = 0usize
+
+    while at < v.len && v[at] != s"fill 108,40 8x16 #${INK}"
+        at += 1
+
+    assert(at + 4 < v.len && v[at + 1] == "clip 108,40 8x16" && v[at + 2] == s"ink #${GROUND}", s.dump())
+    assert(v[at + 3] == s"text 100,40 16x16 '${FLAG}'" && v[at + 4] == "unink", s.dump())
+    assert(v[at + 5] == "unclip", s.dump())
+
+// ## Selecting and highlighting
+
+@test("select takes a character in several cells whole, from either end")
+select_whole()
+    val s = screen()
+
+    s.out(s"a${FLAG}b")
+    s.view.select(0, 0, 0, 2)
+    s.paint()
+    same(s.view.selected(), s"a${FLAG}")
+    assert(s.filled(0, 0, 3, SELECTED), s.dump())
+    s.view.select(0, 2, 0, 4)
+    same(s.view.selected(), s"${FLAG}b")
+    s.view.select(0, 1, 0, 1)
+    same(s.view.selected(), "")
+
+    // Both ends inside it are the whole of it, as with a wide character.
+    s.view.select(0, 2, 0, 2)
+    same(s.view.selected(), FLAG)
+
+@test("a drag ends at the near side of a character, never inside it")
+drag_near_side()
+    val s = screen()
+
+    s.out(s"a${ASTRONAUT}b")
+    s.drag(0.1, 0, 2.9, 0)
+    same(s.view.selected(), "a")
+    s.drag(0.1, 0, 3.1, 0)
+    same(s.view.selected(), s"a${ASTRONAUT}")
+    s.drag(5.9, 0, 3.5, 0)
+    same(s.view.selected(), "b")
+    s.drag(5.9, 0, 2.5, 0)
+    same(s.view.selected(), s"${ASTRONAUT}b")
+
+@test("a double-click takes a word with its characters whole, from any of their cells")
+word_whole()
+    val s = screen()
+
+    s.out(s"x ${ASTRONAUT} y")
+
+    for col in [2.5, 3.5, 4.5, 5.5]
+        s.view.deselect()
+        s.click(col, 0, 2)
+        same(s.view.selected(), ASTRONAUT)
+
+@test("a double-click on a punctuation mark with a tone joined to it takes both and no more")
+punctuation_whole()
+    val s = screen()
+
+    s.out("!\u{1F3FD}ab")
+    s.click(1.5, 0, 2)
+    same(s.view.selected(), "!\u{1F3FD}")
+
+@test("a selection that output has since joined a character across is copied and tinted whole")
+joined_after_selecting()
+    val s = screen()
+
+    s.out("\u{1F1EB}")
+    s.view.select(0, 0, 0, 1)
+    s.out("\u{1F1F7}")
+    same(s.view.selected(), FLAG)
+    assert(s.filled(0, 0, 2, SELECTED), s.dump())
+
+@test("a highlight takes a character in several cells whole")
+highlight_whole()
+    val s = screen()
+
+    s.out(s"a${ASTRONAUT}b")
+    s.view.highlight(range(0, 2, 0, 4).view(), 0)
+    s.paint()
+    assert(s.filled(1, 0, 4, CURRENT), s.dump())
+
+@test("under mode 2027 a selection and a highlight take the wide character whole")
+mode_selected()
+    val s = screen()
+
+    s.out(s"${MODE}a${ASTRONAUT}b")
+    s.view.select(0, 2, 0, 4)
+    same(s.view.selected(), s"${ASTRONAUT}b")
+    s.view.highlight(range(0, 2, 0, 3).view(), 0)
+    s.paint()
+    assert(s.filled(1, 0, 2, CURRENT), s.dump())
+
+// ## Padding
+//
+// A wide character that does not fit in the last column leaves it blank and goes to the next row.
+
+@test("a double-click takes a word through the column a wide character did not fit in")
+word_through_padding()
+    val s = screen()
+
+    s.out("012345678漢z")
+    s.click(1.5, 0, 2)
+    same(s.view.selected(), "012345678漢z")
+    s.view.deselect()
+    s.click(1.0, 1, 2)
+    same(s.view.selected(), "012345678漢z")
+    s.view.deselect()
+    s.click(9.5, 0, 2)
+    same(s.view.selected(), "012345678漢z")
+
+@test("padding is not copied, and the blanks nothing wrote before it are")
+padding_not_copied()
+    val s = screen()
+
+    s.out("ab\x1b[1;10H漢")
+    s.view.select(0, 0, 1, 2)
+    same(s.view.selected(), "ab       漢")
+
+@test("padding that has since been written over is text")
+padding_written_over()
+    val s = screen()
+
+    s.out("012345678漢\x1b[1;10Hz")
+    s.view.select(0, 7, 1, 2)
+    same(s.view.selected(), "78z漢")

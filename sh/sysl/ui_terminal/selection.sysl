@@ -77,32 +77,53 @@ private[ui_terminal] unwritten(t: &Terminal, line: int) -> bool
     true
 end unwritten
 
+// The first column and the columns taken of the character over column `x` of line `line`: a wide
+// one's two, or all the cells `vterm` says are one character. Only where a cell is marked as going
+// on from the one before is `vterm` asked.
+private[ui_terminal] around(t: &Terminal, line: int, x: int) -> (int, int)
+    val cells = t.line(line).cells
+    val lead = if x > 0 && cells[usize(x)].width == 0 then x - 1 else x
+    val w = if cells[usize(lead)].width == 2 then 2 else 1
+    val after = lead + w
+
+    if !cells[usize(lead)].joined && (after >= int(cells.len()) || !cells[usize(after)].joined)
+        return (lead, w)
+
+    val whole = t.cluster_at(line, x)
+
+    (whole.col, whole.width)
+end around
+
 // The kind of thing at a cell: 0 blank, 1 part of a word, 2 punctuation standing alone.
 private kind(t: &Terminal, s: Spot) -> int
-    val row = t.line(s.line)
-    val c = row.cells[usize(s.col)]
-    val cp = if c.width == 0 && s.col > 0 then row.cells[usize(s.col - 1)].cp else c.cp
+    val (col, _) = around(t, s.line, s.col)
+    val cp = t.line(s.line).cells[usize(col)].cp
 
     if blank(cp) then 0 elif wordy(cp) then 1 else 2
 end kind
 
+// The column of a line's padding, or one past the last where it has none.
+private padding_of(t: &Terminal, line: int) -> int = if t.padded(line) then t.cols - 1 else t.cols
+
 // The cell before `s`, on the line above where the text wrapped, or `None` at the start of a line.
 private previous(t: &Terminal, s: Spot) -> Option[Spot]
     if s.col > 0 then return Some(Spot(s.line, s.col - 1))
-    if t.continues(s.line - 1) then return Some(Spot(s.line - 1, t.cols - 1))
+    if t.continues(s.line - 1) then return Some(Spot(s.line - 1, padding_of(t, s.line - 1) - 1))
 
     None
 end previous
 
 private following(t: &Terminal, s: Spot) -> Option[Spot]
-    if s.col + 1 < t.cols then return Some(Spot(s.line, s.col + 1))
+    if s.col + 1 < padding_of(t, s.line) then return Some(Spot(s.line, s.col + 1))
     if t.continues(s.line) then return Some(Spot(s.line + 1, 0))
 
     None
 end following
 
 // The word around a cell, through as many rows as it was wrapped over.
-private[ui_terminal] word_at(t: &Terminal, s: Spot) -> (Spot, Spot)
+private[ui_terminal] word_at(t: &Terminal, at: Spot) -> (Spot, Spot)
+    // Padding is no part of the text: a click on it is a click on what it follows.
+    val s = if at.col == padding_of(t, at.line) then Spot(at.line, at.col - 1) else at
     val k = kind(t, s)
     var a = s
     var b = s
@@ -118,10 +139,10 @@ private[ui_terminal] word_at(t: &Terminal, s: Spot) -> (Spot, Spot)
                 Some(q) -> if kind(t, q) == k then b = q else break
                 None -> break
     else
-        val c = t.line(s.line).cells[usize(s.col)]
+        val (col, w) = around(t, s.line, s.col)
 
-        if c.width == 0 && s.col > 0 then a = Spot(s.line, s.col - 1)
-        if c.width == 2 then b = Spot(s.line, s.col + 1)
+        a = Spot(s.line, col)
+        b = Spot(s.line, col + w - 1)
 
     (a, Spot(b.line, b.col + 1))
 end word_at
@@ -140,44 +161,49 @@ private[ui_terminal] line_at(t: &Terminal, a: int) -> (Spot, Spot)
     (Spot(first, 0), Spot(last, t.cols))
 end line_at
 
-// A boundary moved off the middle of a wide character, to its near side: `left` when the pointer is
-// in the character's first half.
+// A boundary moved off the inside of a character, to its start when `left` and else its end.
 private[ui_terminal] snapped(t: &Terminal, s: Spot, left: bool) -> Spot
     if s.col <= 0 || s.col >= t.cols then return s
-    if t.line(s.line).cells[usize(s.col)].width != 0 then return s
 
-    Spot(s.line, if left then s.col - 1 else s.col + 1)
+    val (col, w) = around(t, s.line, s.col)
+
+    if col == s.col then return s
+
+    Spot(s.line, if left then col else col + w)
 end snapped
 
 // The text between two spots.
 //
 // **Rows the terminal wrapped are one line**, joined with nothing between them, and a row that ended
 // itself ends in a newline with the blanks after its text dropped: a program that clears to the end
-// of a line did not write them.
+// of a line did not write them. A wrapped row keeps all of its blanks but padding. A character in
+// several cells is taken whole, whichever of them an end is on.
 private[ui_terminal] text_between(t: &Terminal, a: Spot, b: Spot) -> string
     val out: Buf[u8] = buf()
 
     for line in a.line..b.line
         val r = t.line(line)
-        val lo = if line == a.line then a.col else 0
-        val hi = if line == b.line then b.col else t.cols
-        val begun = out.len()
+        var lo = if line == a.line then a.col else 0
+        var hi = if line == b.line then b.col else t.cols
         val joins = t.continues(line)
-        var solid = begun
+        val padding = padding_of(t, line)
+        var solid = out.len()
+
+        if hi > lo
+            lo = snapped(t, Spot(line, lo), true).col
+            hi = snapped(t, Spot(line, hi), false).col
 
         for x in lo..<hi
             val c = r.cells[usize(x)]
 
-            if c.width == 0 then continue
+            if c.width == 0 || x == padding then continue
 
             if c.cp == 0 then out.push(0x20)
             else out.extend(t.cell_text(c).bytes)
 
-            // On a wrapped row a blank that was written is text, and one that was not is the column a
-            // wide character did not fit in.
-            if c.cp != 0 && (c.cp != 0x20 || joins) then solid = out.len()
+            if c.cp != 0 && c.cp != 0x20 then solid = out.len()
 
-        if hi >= t.cols then out.truncate(solid)
+        if hi >= t.cols && !joins then out.truncate(solid)
         if line < b.line && !joins then out.push(0x0A)
 
     from_utf8_unchecked(out.view())

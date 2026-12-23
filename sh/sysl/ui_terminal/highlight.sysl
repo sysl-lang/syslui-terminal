@@ -264,7 +264,11 @@ private[ui_terminal] glows(t: &Terminal, s: Shines) -> Buf[Glow]
                     val x = if line == a then h.from_col else 0
                     val y = if line == b then h.to_col else t.cols
 
-                    if y > x then out.push(Glow(line - top, x, y, h.current))
+                    if y > x
+                        val lo = snapped(t, Spot(line, x), true).col
+                        val hi = snapped(t, Spot(line, y), false).col
+
+                        out.push(Glow(line - top, lo, hi, h.current))
             None -> ()
     end while
 

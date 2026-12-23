@@ -90,6 +90,9 @@ view.feed(output)
   default colours are the theme's `ink` and `ground`. Bold also brightens the eight base colours, as
   xterm does. The faces are the canvas's; a face that is not on the regular one's grid has its
   characters placed one at a time.
+- **Clusters.** A flag, a joined emoji or a skin tone draws as one character, with mode 2027 on or
+  off. With it off the character spans the columns the program counted, and the cursor covers the
+  cells of whichever part the program is on. Selections and highlights take it whole.
 - **Nothing blinks.** Blinking text and a blinking cursor are drawn steady.
 - **Links.** What a program marked with OSC 8, and `http://` and `https://` addresses in its output,
   wrapped ones whole. The pointer underlines every piece. A click opens; where the program takes the

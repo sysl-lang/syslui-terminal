@@ -263,9 +263,7 @@ highlights_reflow_wide()
     wide(m, 4)
     assert(m.filled(2, 1, 2, CURRENT) && m.used(CURRENT) == 1, m.dump())
     wide(m, 10)
-
-    // `vterm` leaves the padding in the line, so the second character is a column further on.
-    assert(m.filled(6, 0, 2, CURRENT) && m.used(CURRENT) == 1, m.dump())
+    assert(m.filled(5, 0, 2, CURRENT) && m.used(CURRENT) == 1, m.dump())
 
 @test("highlights follow their lines into the scrollback and back when the height changes")
 highlights_reflow_height()
