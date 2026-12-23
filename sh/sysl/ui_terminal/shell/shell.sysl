@@ -16,13 +16,18 @@ import sysl.time.{Duration, millis, monotonic}
 //
 //     app("Terminal", () -> sh.view, on_frame = dt -> sh.tick())
 //
-// `tick` once a frame is all the running there is to do. It never waits, so the window goes on
-// drawing whatever the program does.
+// `tick` once a frame is all the running there is to do. It is over in half a frame at most, so the
+// window goes on drawing whatever the program does.
 
 /** How long `tick` reads the program's output for unless told otherwise: half a frame of a display
  * drawing 60 a second, which leaves the other half to draw it in.
  */
 val TICK: Duration = millis(8)
+
+// How much output in one tick makes the program one that is writing without a pause, and how long such
+// a one is then waited for, within the tick's time.
+private const FLOOD: usize = 4096
+private val MOMENT = millis(1)
 
 struct Shell
     view: &TerminalView
@@ -61,14 +66,20 @@ struct Shell
         if self.lost.is_some() then return false
 
         val deadline = monotonic() + spend
+        var left = spend
 
-        // Reading may catch up with the program in the middle of its writing, so it is asked again.
+        // Reading may catch up with a program in the middle of its writing, and what is left of the
+        // time would then be lost to it. So one that has written a lot is given a moment to go on; one
+        // that has answered a key is not waited for.
         loop
-            self.pty.pump(&*self.view.term, millis(0), deadline - monotonic()) match
+            val moment = if self.arrived >= FLOOD then (if left < MOMENT then left else MOMENT) else millis(0)
+
+            self.pty.pump(&*self.view.term, moment, left) match
                 Ok(n) ->
                     self.arrived += n
+                    left = deadline - monotonic()
 
-                    if n == 0 || monotonic() >= deadline then break
+                    if n == 0 || left <= millis(0) then break
                 Err(e) ->
                     self.lost = Some(e)
                     return false
