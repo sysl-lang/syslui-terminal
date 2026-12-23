@@ -6,7 +6,7 @@ what the program in it expects. Links in the output are clickable.
 
 ```hocon
 dependencies {
-  syslui-terminal { git = "github.com/sysl-lang/syslui-terminal", version = "0.1.1" }
+  syslui-terminal { git = "github.com/sysl-lang/syslui-terminal", version = "0.1.0" }
 }
 ```
 
